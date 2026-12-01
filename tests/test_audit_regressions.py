@@ -1,5 +1,6 @@
 """Regressions from the independent November company-attribution audit."""
 
+import json
 from unittest.mock import patch
 from datetime import datetime, timezone
 
@@ -47,6 +48,60 @@ def test_article_publication_date_uses_article_evidence_and_ignores_modification
     ]) is None
     article = BeautifulSoup('<main><h1>Ny avtale</h1><p>Publisert: 12. november 2026</p></main>', "html.parser")
     assert _article_publication_date(article, url, []) == "2026-11-12"
+
+
+def test_article_date_above_headline_and_nynorsk_newsroom():
+    from norway_company_agent.website import _article_publication_date
+
+    site = "https://example.no/"
+    markup = '<a href="/nyhende/">Nyhende</a><a href="/om-oss/">Om oss</a>'
+    assert site + "nyhende/" in _priority_links(site, BeautifulSoup(markup, "html.parser"))
+    header = '<div><p class="news-article-date">9. oktober 2026</p><h1>Ny avtale signert</h1></div>'
+    article_url = site + "nyhende/ny-avtale-signert"
+    assert _article_publication_date(BeautifulSoup(header, "html.parser"), article_url, []) == "2026-10-09"
+    assert _article_publication_date(BeautifulSoup(header, "html.parser"), site + "nyhende/", []) is None
+    updated = header.replace("news-article-date", "news-article-date modified")
+    assert _article_publication_date(BeautifulSoup(updated, "html.parser"), article_url, []) is None
+
+
+def test_site_identity_keeps_labelled_org_conflicts_and_ignores_project_amounts():
+    profile = {"organisation_number": "981322916", "name": "Eksempel Drift AS"}
+    site = {"status": "available", "value": {"title": "Eksempel Drift AS", "final_url": "https://eksempel.no/",
+            "identity_text_excerpt": "Eksempel Drift AS", "main_text_excerpt": "Investeringen er 133 000 000 kroner."}}
+    profile["evidence"] = {"website": site}
+    assert not assess_entity_identity(profile)["veto_reasons"]
+    site["value"]["identity_text_excerpt"] = "Eksempel Drift AS Org: 133 000 000"
+    assert "different_org_number_in_evidence:['133000000']" in assess_entity_identity(profile)["veto_reasons"]
+
+
+def test_wordpress_date_requires_matching_article_and_post_reference():
+    from norway_company_agent.website import _wordpress_date_evidence, extract_wp_json_news
+
+    url = "https://example.no/articles/new-product-launch/"
+    feed = "https://example.no/wp-json/wp/v2/posts?per_page=5"
+    payload = json.dumps([{"id": 42, "link": url, "date": "2026-11-12T10:00:00",
+                           "title": {"rendered": "New product launch"}}]).encode()
+    post, = extract_wp_json_news(payload, feed, feed)
+    stamp = "2026-11-30T12:00:00+00:00"
+    listing = {"url": feed, "retrieved_at": stamp, "content_sha256": post["content_sha256"]}
+    article = {"url": url, "wordpress_post_url": "https://example.no/wp-json/wp/v2/posts/42"}
+    proof = _wordpress_date_evidence(article, post, listing)
+    assert proof["published_at"] == "2026-11-12"
+    assert proof["content_sha256"] == post["content_sha256"]
+    assert _wordpress_date_evidence({**article, "url": url + "another"}, post, listing) is None
+    assert _wordpress_date_evidence({**article, "wordpress_post_url": article["wordpress_post_url"][:-1] + "3"},
+                                    post, listing) is None
+
+
+def test_dated_billing_instructions_are_not_company_news():
+    from norway_company_agent.verified_items import validate_news_item
+
+    item = {"title": "Hvordan ettergå faktura", "url": "https://example.no/hvordan-etterga-faktura/",
+            "published_at": "2026-11-12", "content_sha256": "a" * 64,
+            "verification": "article_fetched", "name_in_article": True}
+    assert validate_news_item(item, company_name="Eksempel AS", site_url="https://example.no/") == (
+        False, "customer_help_article_not_news",
+    )
 
 
 def test_job_deadline_requires_an_explicit_label_in_the_advert():
@@ -182,6 +237,56 @@ def test_group_website_followup_caps_requests_and_publishes_local_presence(monke
     assert enriched["website"] is None
     assert enriched["website_followup"]["status"] == "available"
     assert enriched["evidence"]["norwegian_website_presence"]["value"]["url"] == group
+
+
+@pytest.mark.parametrize("contact_number, publishes", [("958684975", True), ("986924159", False)])
+def test_website_followup_retries_budget_limited_candidate_and_requires_operator(
+    monkeypatch, contact_number, publishes,
+):
+    import run_agent
+
+    org = "958684975"
+    name = "Example Motor Norway AS"
+    group = "https://example-group.com/"
+    candidate = "https://examplemotornorway.no"
+    profile = {"organisation_number": org, "name": name, "website": group, "evidence": {}}
+    official = {"registry_live": {"status": "available", "value": {"website": group, "organisation_number": org}}}
+    monkeypatch.setattr(run_agent, "places_available", lambda: False)
+    monkeypatch.setattr(run_agent, "keyless_search_available", lambda: False)
+    monkeypatch.setattr(run_agent, "verify_norid_domain_ownership", lambda *args, **kw: None)
+    outcomes = []
+
+    def probe(item, *, accept_candidate, **kwargs):
+        item["domain_probe_diagnostics"] = [{"url": candidate, "status": "candidate_proposed"}]
+        assert not accept_candidate(candidate)
+
+    def fetch(url, *, budget, **kwargs):
+        if url == group:
+            assert all(budget.try_start_request() for _ in range(8))
+            return {"status": "available", "value": {"final_url": group, "title": "Example Group AB"}}, {}
+        assert url == candidate
+        if not all(budget.try_start_request() for _ in range(3)):
+            outcomes.append("budget_exhausted")
+            return {"status": "source_error", "note": "URLError: website request budget exhausted"}, {}
+        outcomes.append("fetched")
+        assert [budget.try_start_request() for _ in range(3)] == [True, True, False]
+        return {"status": "available", "source_url": candidate, "content_sha256": "a" * 64,
+                "value": {"final_url": candidate, "title": name,
+                          "identity_text_excerpt": f"{name}. Org.nr. {contact_number}",
+                          "content_sha256": "a" * 64}}, {}
+
+    monkeypatch.setattr(run_agent, "probe_heuristic_domain", probe)
+    monkeypatch.setattr(run_agent, "fetch_website", fetch)
+    budget = BudgetTracker(max_requests=80, request_reserve=2)
+    with budget.attributed_to(org):
+        enriched, _ = run_agent.enrich_single_company(
+            profile, set(), ["website"], budget, max_company_requests=12, official_records=official,
+        )
+
+    assert outcomes == ["budget_exhausted", "fetched"]
+    assert (enriched.get("website") == candidate) is publishes
+    assert enriched["website_followup"]["alternate_domain"]["status"] == ("available" if publishes else "unverified")
+    assert (enriched["website_followup"]["status"] == "available") is publishes
 
 
 def test_registered_subunit_website_is_only_a_discovery_lead():
@@ -326,7 +431,7 @@ def test_current_feed_precedes_the_generic_media_assets_page():
         <a href="/careers/">Careers</a>
     """, "html.parser")
     links = _priority_links("https://mowi.com/", soup, limit=4)
-    assert "https://mowi.com/wp-json/wp/v2/posts?per_page=5" in links
+    assert any(url.startswith("https://mowi.com/wp-json/wp/v2/posts?per_page=20&") for url in links)
     assert "https://mowi.com/media/" not in links
 
 
@@ -683,15 +788,21 @@ def test_live_registry_history_and_purpose_are_exposed_with_source():
     live = {"status": "available", "source_type": "official_registry_live",
             "source_url": "https://data.brreg.no/enhetsregisteret/api/enheter/998401836",
             "content_sha256": "b" * 64,
-            "value": {"name": "STIFTELSEN ØYNI", "aktivitet": ["Religiøs virksomhet."],
+            "value": {"organisation_number": "998401836", "name": "STIFTELSEN ØYNI",
+                      "aktivitet": ["Religiøs virksomhet."], "vedtektsfestetFormaal": ["Forvalte eiendommen."],
                       "historiskeNavn": [{"navn": "STIFTELSEN ØYNI MENIGHET", "tilDato": "2025-02-20"},
                                          {"navn": "STIFTELSEN ØYNI"}]}}
     profile = {"organisation_number": "998401836", "name": "STIFTELSEN ØYNI", "evidence": {"registry_live": live}}
     apply_live_registry_precedence(profile, live)
-    claims, _ = build_contract_claims_and_evidence(profile, "2026-11-20T00:00:00Z")
+    claims, evidence = build_contract_claims_and_evidence(profile, "2026-11-20T00:00:00Z")
     by_field = {claim["field"]: claim for claim in claims}
     assert profile["former_names"] == ["STIFTELSEN ØYNI MENIGHET"]
-    assert by_field["registered_business_purpose"]["value"] == "Religiøs virksomhet."
+    by_id = {item["id"]: item for item in evidence}
+    for field, source in (("registered_business_activity", "aktivitet"),
+                          ("statutory_business_purpose", "vedtektsfestetFormaal")):
+        assert by_field[field]["value"] == live["value"][source][0]
+        assert by_id[by_field[field]["evidence_ids"][0]]["source_fields"][0]["source_pointer"] == f"/{source}"
+    assert "registered_business_purpose" not in by_field
     assert by_field["legal_name_history"]["value"] == [
         {"name": "STIFTELSEN ØYNI MENIGHET", "from": None, "until": "2025-02-20"}]
     assert by_field["legal_name_history"]["evidence_ids"] == ["ev-registry_live-998401836"]
@@ -755,14 +866,210 @@ def test_zero_live_employee_count_keeps_live_source_and_value():
 
 
 def test_social_link_cites_the_page_where_it_was_observed():
-    profile = {"organisation_number": "981929055", "evidence": {"website": {
-        "status": "available", "source_url": "https://telia.no/", "retrieved_at": "2026-11-15T00:00:00Z",
+    profile = {"organisation_number": "981929055", "name": "TELIA NORGE AS", "evidence": {"website": {
+        "status": "available", "source_url": "https://telia.no/", "retrieved_at": "2026-11-15T00:00:00Z", "content_sha256": "b" * 64,
         "value": {"final_url": "https://telia.no/", "identity_assessment": {"publishable": True},
-                  "social_links": [{"platform": "youtube", "url": "https://youtube.com/@telia",
+                  "pages": [{"url": "https://telia.no/om-oss/", "content_sha256": "c" * 64}],
+                  "social_links": [{"platform": "youtube", "url": "https://youtube.com/@telianorge",
                                     "source_url": "https://telia.no/om-oss/", "content_sha256": "c" * 64}]}}}}
     obs = extract_social_observations(profile)[0]
     assert obs["source_url"] == "https://telia.no/om-oss/"
     assert obs["content_sha256"] == "c" * 64
+    value = profile["evidence"]["website"]["value"]
+    value["social_links"][0]["url"] = "https://youtube.com/@telianorgegroup"
+    assert extract_social_observations(profile) == []
+
+
+def test_projection_keeps_only_verified_company_links():
+    from norway_company_agent.publication import project_envelope, remove_unverified_site_claims
+
+    bad = "https://manager.example/other-company"
+    official = "https://bakery.example/"
+    claim = {"field": "official_website", "value": official, "availability": "available", "evidence_ids": ["proof"]}
+    declared = {"field": "registry_declared_website", "value": bad, "availability": "available", "evidence_ids": ["rejected"]}
+    envelope = {
+        "claims": remove_unverified_site_claims([claim, declared]),
+        "evidence": [{"id": "proof", "source_url": official}, {"id": "rejected", "source_url": bad}],
+        "profile": {"website_attempts": [{"source_url": bad}], "website": official, "summary": f"Checked {bad}"},
+    }
+    result = project_envelope(envelope)
+    assert result["claims"] == [claim]
+    assert result["evidence"] == [{"id": "proof", "source_url": official}]
+    assert result["profile"]["website"] == official
+    assert "manager.example" not in str(result)
+    assert envelope["profile"]["website_attempts"]
+
+
+def test_replay_normalizes_liquidation_and_preserves_unverified_registry_url_for_research():
+    from norway_company_agent.batch import terminal_envelope
+
+    org = "927927535"
+    timestamp = "2026-11-30T00:00:00Z"
+    profile = {"organisation_number": org, "name": "Company AS", "liquidating": False, "bankrupt": True,
+               "collection_mode": "reused_snapshot", "evidence": {"registry_live": {
+                   "status": "available", "source_type": "official_registry_live",
+                   "source_url": f"https://data.brreg.no/enhetsregisteret/api/enheter/{org}",
+                   "retrieved_at": timestamp, "content_sha256": "a" * 64,
+                   "value": {"organisasjonsnummer": org, "underAvvikling": True, "konkurs": False,
+                             "underTvangsavviklingEllerTvangsopplosning": False, "hjemmeside": "manager.example"},
+               }}}
+    result = terminal_envelope(profile, run_id="audit", modules=["registry_live"], started_at=timestamp,
+                               completed_at=timestamp, require_legal_operator=True)
+    assert result["profile"]["liquidating"] is True
+    assert result["profile"]["bankrupt"] is False
+    assert result["profile"]["website"] is None
+    assert "manager.example" not in str(result)
+    assert profile["registry_website_declaration"]["value"] == "manager.example"
+    assert profile["registry_website_declaration"]["content_sha256"] == "a" * 64
+
+
+def test_newsroom_headline_cards_and_registered_acronym():
+    from norway_company_agent.verified_items import first_party_news_about_company
+    from norway_company_agent.website import _article_publication_date, extract_website_news
+
+    origin = "https://pbl.no"
+    path = "/aktuelt/ny-pensjonsavtale"
+    title = "PBL orienterer om ny pensjonsavtale"
+    html = f'<a href="{path}"><h3>{title}</h3><span>23. nov 2026</span></a>'
+    soup = BeautifulSoup(html, "lxml")
+    items = extract_website_news(origin, soup, html)
+    assert [(item["url"], item["published_at"], item["verification"]) for item in items] == [
+        (origin + path, "2026-11-23", "site_listing"),
+    ]
+    article = BeautifulSoup(f"<div><h1>{title}</h1><p>Publisert: 23. nov 2026</p></div>", "lxml")
+    assert _article_publication_date(article, origin + path, []) == "2026-11-23"
+    name = "PBL (PRIVATE BARNEHAGERS LANDSFORBUND)"
+    assert first_party_news_about_company(name, title, "PBL har meldt om en ny avtale.", site_url=origin)
+    assert not first_party_news_about_company(name, title, "PBL har meldt om en ny avtale.", site_url="https://news.example")
+
+
+def test_news_dates_are_attributed_to_each_card_and_article_header():
+    from norway_company_agent.website import _article_publication_date, extract_website_news
+
+    url = "https://example.no/aktuelt"
+    html = '<main><div><span>23. nov 2026</span><h2><a href="/aktuelt/ny-pensjonsavtale-signert">Ny pensjonsavtale</a></h2></div>' \
+           '<div><span>22. nov 2026</span><h2><a href="/aktuelt/ny-konferanse-annonsert">Ny konferanse</a></h2></div></main>'
+    assert [(item["title"], item["published_at"]) for item in extract_website_news(url, BeautifulSoup(html, "lxml"), html)] == [
+        ("Ny pensjonsavtale", "2026-11-23"), ("Ny konferanse", "2026-11-22"),
+    ]
+    page = '<main><div>Hovedmeny</div><article><header><h1>Ny pensjonsavtale</h1><p>Avtalen gjelder i 2027.</p>' \
+           '<span>Publisert: 23. nov 2026</span></header><h2>Om avtalen</h2></article></main>'
+    assert _article_publication_date(BeautifulSoup(page, "lxml"), url + "/ny-pensjonsavtale-signert", []) == "2026-11-23"
+
+
+def test_first_party_operating_update_requires_registry_contact_in_article():
+    from norway_company_agent.verified_items import first_party_news_about_company
+
+    title = "Vi har utvida verkstedet"
+    body = "Vi har utvida verkstedet med en ny avdeling. Ring 22 11 44 77 for time."
+    assert first_party_news_about_company("Eksempel AS", title, body, registered_phone="22114477")
+    assert not first_party_news_about_company("Eksempel AS", title, body, registered_phone="22114400")
+    assert not first_party_news_about_company("Eksempel AS", title, "Kontakt oss på 22 11 44 77", registered_phone="22114477")
+
+
+def test_nested_company_vacancy_and_explicit_deadline_are_discoverable():
+    from norway_company_agent.website import extract_job_deadline
+
+    html = '<a href="/karriere/ledige-stillinger/verkstedleder" class="job"><h3>Verkstedleder</h3></a>'
+    jobs = extract_website_jobs("https://example.no/karriere/", BeautifulSoup(html, "lxml"), html)
+    assert [job["url"] for job in jobs] == ["https://example.no/karriere/ledige-stillinger/verkstedleder"]
+    assert jobs[0]["requires_ad_verification"] is True
+    assert extract_job_deadline("Søk innen 30. desember 2026") == "2026-12-30"
+    assert extract_job_deadline("Søknadsfrist: /2026/12/ Status") is None
+
+
+def test_a_brand_site_can_prove_its_registered_operator_in_its_privacy_policy():
+    from norway_company_agent.identity import apply_entity_identity_gate
+
+    org = "920765149"
+    legal_name = "TEGNERI TALERA AS"
+    origin = "https://www.ebbenebb.no/"
+    policy_url = origin + "policies/privacy-policy"
+    profile = {"organisation_number": org, "name": legal_name, "evidence": {"registry_live": {
+        "status": "available", "source_type": "official_registry_live",
+        "value": {"organisasjonsnummer": org, "navn": legal_name},
+    }}}
+    policy = {"url": policy_url, "content_sha256": "b" * 64,
+              "visible_text_excerpt": "Tegneri Talera AS / Ebbe Nebb («vi» eller «oss») samler inn og beskytter "
+              "personopplysninger når du besøker nettsiden vår, handler i nettbutikken eller kontakter oss."}
+    website = {"status": "available", "source_url": origin, "content_sha256": "a" * 64,
+               "value": {"final_url": origin, "title": "Ebbe Nebb", "pages": [policy]}}
+    gated = apply_entity_identity_gate(profile, website, require_legal_operator=True)
+    assert gated["assessment"]["publishable"]
+    assert gated["website"]["value"]["operator_proof"]["source_url"] == policy_url
+
+    policy["visible_text_excerpt"] = "Tegneri Talera AS leverer noen av ressursene våre. Vi samler inn personopplysninger."
+    assert not apply_entity_identity_gate(profile, website, require_legal_operator=True)["assessment"]["publishable"]
+
+
+def test_registered_contact_counts_fold_subunits_and_reject_shared_mail(tmp_path):
+    from norway_company_agent.discovery import registry_contact_counts
+
+    snapshot = tmp_path / "registry.csv"
+    snapshot.write_text(
+        "organisasjonsnummer,overordnetEnhet,telefon,epostadresse\n"
+        "111111111,,22112211,post@business.no\n"
+        "222222222,111111111,22112211,shop@business.no\n"
+        "333333333,,22113311,info@business.no\n", encoding="utf-8",
+    )
+    profile = {"organisation_number": "111111111", "evidence": {"registry": {"value": {
+        "telefon": "22 11 22 11", "epostadresse": "post@business.no",
+    }}}}
+    assert registry_contact_counts(snapshot, [profile]) == {"111111111": ["phone:22112211"]}
+
+
+def test_nav_rejects_unverified_employer_even_when_connector_sets_exact_entity():
+    from norway_company_agent.verified_items import validate_job_item
+
+    item = {"kind": "nav_ad", "url": "https://arbeidsplassen.nav.no/stillinger/stilling/c86d12e0-4a0a-4b07-a580-4153ff82cdc8",
+            "title": "Project Manager", "content_sha256": "b" * 64, "employer_name": "BAKERY AS", "exact_entity": True}
+    assert validate_job_item(item, org="111111111", company_name="BAKERY AS") == (False, "nav_current_registered_check_required")
+
+
+def test_cached_operator_page_is_retrieved_in_the_normal_crawl(monkeypatch):
+    from io import BytesIO
+    from norway_company_agent import website
+
+    home = "https://bakery.example/"
+    legal = f"{home}contact"
+    pages = []
+
+    class Response(BytesIO):
+        headers = {"content-type": "text/html"}
+
+        def geturl(self):
+            return home
+
+    def secondary(url, **kwargs):
+        pages.append(url)
+        return {"url": url, "content_sha256": "a" * 64}, [], 1, 10, 1, None
+
+    monkeypatch.setattr(website, "assert_public_url", lambda url: None)
+    monkeypatch.setattr(website, "_robots_allowed", lambda *args: True)
+    monkeypatch.setattr(website, "_safe_urlopen", lambda *args, **kwargs: Response(b"<html><title>Bakery</title></html>"))
+    monkeypatch.setattr(website, "_priority_links", lambda *args, **kwargs: [])
+    monkeypatch.setattr(website, "_fetch_secondary_page", secondary)
+    monkeypatch.setattr(website, "extract_tls_san", lambda host: [])
+
+    record, _ = website.fetch_website(home, proof_url=legal)
+    assert record["status"] == "available", record.get("note")
+    assert pages[0] == legal
+
+
+def test_distinct_contact_requires_matching_company_address_and_number():
+    from norway_company_agent.identity import _distinct_registry_contact_proof
+
+    profile = {"name": "Nordvik Bakeri AS", "organisation_number": "111111111",
+               "distinct_registry_contacts": ["phone:22112211"], "evidence": {"registry_live": {
+                   "status": "available", "value": {"organisation_number": "111111111", "telefon": "22 11 22 11",
+                       "website": "bakeri.example", "forretningsadresse": {"adresse": ["Bakeriveien 7"], "postnummer": "0183"}},
+               }}}
+    page = {"url": "https://bakeri.example/kontakt", "content_sha256": "a" * 64,
+            "identity_text_excerpt": "Nordvik Bakeri, Bakeriveien 7, 0183 Oslo. Telefon 22 11 22 11."}
+    captured = {"final_url": "https://bakeri.example/", "pages": [page]}
+    assert _distinct_registry_contact_proof(profile, captured)["source_url"] == page["url"]
+    page["identity_text_excerpt"] += " Org nr: 222 222 222"
+    assert _distinct_registry_contact_proof(profile, captured) is None
 
 
 def test_bounded_job_search_cannot_claim_company_has_no_openings():
@@ -862,6 +1169,21 @@ def test_failed_official_module_is_not_reported_as_absent():
     assert {records[k]["status"] for k in records} == {"source_error"}
 
 
+def test_successful_financials_survive_an_unavailable_live_registry():
+    def fetch(url: str) -> FetchResult:
+        if "enhetsregisteret" in url:
+            return FetchResult(url, 403, 0, 0, error="blocked")
+        body = [{"id": 2, "regnskapsperiode": {"tilDato": "2025-12-31"},
+                 "resultatregnskapResultat": {"aarsresultat": 1200}}]
+        return FetchResult(url, 200, 1, 100, body=body, content_sha256="a" * 64)
+
+    records, _ = fetch_official_modules("981929055", {"registry_live", "financials"}, fetcher=fetch)
+    assert records["registry_live"]["status"] == "blocked"
+    assert records["registry_live"]["value"] is None
+    assert records["financials"]["status"] == "available"
+    assert records["financials"]["value"]["records"]
+
+
 def test_career_page_keeps_distinct_same_title_advert_links():
     html = ('<a href="/ledig-stilling-2">Konstruktør til utviklingsavdelingen</a>'
             '<a href="/ledig-stilling-3">Konstruktør til utviklingsavdelingen</a>')
@@ -950,6 +1272,39 @@ def test_registry_does_not_retry_after_wall_budget_expires(monkeypatch):
     assert records["registry_live"]["status"] == "source_error"
     assert results[0].error == "budget_exhausted"
     send_request.assert_not_called()
+    sleep.assert_not_called()
+
+
+def test_collection_reserves_time_for_output(monkeypatch):
+    from norway_company_agent import budget
+
+    now = 100.0
+    monkeypatch.setattr(budget.time, "monotonic", lambda: now)
+    tracker = BudgetTracker(max_requests=10, max_time_seconds=60, finalization_reserve_seconds=5)
+    now = 154.0
+    assert tracker.remaining_seconds() == 1
+    assert tracker.try_start_request()
+    now = 155.0
+    assert not tracker.try_start_request()
+    assert tracker.fetch_json("https://data.brreg.no/").error == "budget_exhausted"
+    assert tracker.report()["total_requests"] == 1
+
+
+def test_registry_timeout_and_backoff_fit_remaining_budget(monkeypatch):
+    from unittest.mock import Mock
+    from urllib.error import URLError
+
+    from norway_company_agent import http
+
+    monkeypatch.setattr(http.time, "monotonic", lambda: 100.0)
+    send_request = Mock(side_effect=URLError("timeout"))
+    sleep = Mock()
+    monkeypatch.setattr(http.urllib.request, "urlopen", send_request)
+    monkeypatch.setattr(http.time, "sleep", sleep)
+    result = http.fetch_json("https://data.brreg.no/", deadline=100.25)
+    assert result.error == "budget_exhausted"
+    assert result.request_count == 1
+    assert send_request.call_args.kwargs["timeout"] == 0.25
     sleep.assert_not_called()
 
 

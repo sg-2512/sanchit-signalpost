@@ -114,7 +114,18 @@ def score_search_candidate(profile: dict[str, Any], result: dict[str, Any]) -> d
     # fetched site must still pass the strict legal-operator publication gate.
     exact_search_identity = org_match and all_name_tokens and not directory_path
     name_domain_identity = name_in_host and (org_match or all_name_tokens_in_title)
-    publishable_candidate = score >= 0.75 and (exact_search_identity or name_domain_identity)
+    legal_page = any(re.fullmatch(r"(?:terms|terms-of-(?:use|service|sale)|legal-notice|impressum|salgsbetingelser|kjøpsvilkår|vilkar|vilkår)", part)
+                     for part in path_parts)
+    exact_name_in_snippet = bool(name_tokens and re.search(
+        r"(?<!\w)" + r"\s+".join(map(re.escape, name_tokens)) + r"(?!\w)", " ".join(snippet_tokens),
+    ))
+    # A legal page can name the operator even when its brand and domain differ.
+    # The page itself still needs to pass the normal operator check.
+    legal_page_lead = legal_page and exact_name_in_snippet and not directory_path
+    if legal_page_lead:
+        score = max(score, 0.75)
+        reasons.append("exact legal name appears in a legal-page result")
+    publishable_candidate = score >= 0.75 and (exact_search_identity or name_domain_identity or legal_page_lead)
     return {
         "status": "accepted_for_crawl" if publishable_candidate else "review" if score >= 0.6 else "rejected",
         "score": score,
@@ -152,6 +163,7 @@ def discover_company_websites_keyless(
     budget: Any | None = None,
     timeout: float = 12.0,
     max_candidates: int = 2,
+    legal_pages: bool = False,
 ) -> list[str]:
     """Return strict website crawl candidates from Tavily's keyless search route.
 
@@ -174,7 +186,8 @@ def discover_company_websites_keyless(
             return []
         _KEYLESS_SEARCH_REQUESTS += 1
 
-    query = build_company_search_query(profile)
+    name = " ".join(str(profile.get("name") or "").split())
+    query = f'"{name}" (personvern OR vilkår OR kontakt)' if legal_pages else build_company_search_query(profile)
     body = json.dumps({
         "query": query,
         "max_results": 6,
@@ -233,7 +246,8 @@ def discover_company_websites_keyless(
 
 def _domain_slugs(name: str) -> list[str]:
     """Generate conservative Norwegian domain labels without treating them as proof."""
-    clean_name = re.sub(r"\b(?:AS|ASA|ANS|DA|ENK|NUF|SA)\b", " ", name, flags=re.I)
+    clean_name = re.sub(r"\s+A\s*[/\.]\s*S\.?\s*$", "", name, flags=re.I)
+    clean_name = re.sub(r"\b(?:AS|ASA|ANS|DA|ENK|NUF|SA)\b", " ", clean_name, flags=re.I)
     clean_name = " ".join(clean_name.split())
     ascii_name = unicodedata.normalize(
         "NFKD",
@@ -296,7 +310,19 @@ def probe_heuristic_domain(
     if not candidates:
         return None
     full_name_slugs = {slug for slug in candidates[:2] if slug not in {candidates[0] + "as", candidates[0] + "-as"}}
-    for cand in (tokens[0] if len(tokens[0]) >= 5 else "",):
+    brand_labels = []
+    if len(tokens[0]) >= 5:
+        brand_labels.append(tokens[0])
+    # Names with historical initials and a generation suffix often register
+    # their domain without the suffix. Do not remove arbitrary final words.
+    abbreviated_name = re.sub(r"\s+a\s*[/\.]\s*s\.?\s*$", "", name.casefold())
+    words = re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKD", abbreviated_name).encode("ascii", "ignore").decode())
+    words = [word for word in words if word not in {"as", "asa", "nuf"}]
+    if len(words) >= 3 and words[-1] in {"jr", "junior", "sr", "senior"}:
+        label = "".join(words[:-1])
+        if 6 <= len(label) <= 63:
+            brand_labels.insert(0, label)
+    for cand in reversed(brand_labels):
         if cand and len(cand) >= 3 and cand not in candidates:
             candidates.insert(min(2, len(candidates)), cand)
     # A distinctive first word plus the line of business is commonly used
@@ -340,7 +366,7 @@ def probe_heuristic_domain(
     domains = []
     for slug in candidates:
         domains.append(f"{slug}.no")
-        if include_com and slug in full_name_slugs:
+        if include_com and (slug in full_name_slugs or slug in brand_labels):
             domains.append(f"{slug}.com")
     for dom in domains[:max(0, max_candidates)]:
         url = f"https://{dom}"
@@ -371,6 +397,19 @@ def probe_heuristic_domain(
             return final_url
 
     return None
+
+
+def unfetched_legal_name_domain(profile: dict[str, Any], fetched_hosts: set[str]) -> str | None:
+    """Recover a DNS-confirmed .no candidate using the complete legal name."""
+    labels = _domain_slugs(str(profile.get("name") or ""))
+    if not labels or len(labels[0].replace("-", "")) < 7:
+        return None
+    host = f"{labels[0]}.no"
+    if host in fetched_hosts:
+        return None
+    return next((row["url"] for row in profile.get("domain_probe_diagnostics") or []
+                 if row.get("status") == "candidate_proposed"
+                 and urllib.parse.urlsplit(row["url"]).hostname in {host, f"www.{host}"}), None)
 
 
 GENERIC_MAIL_DOMAINS = {
@@ -409,3 +448,38 @@ def extract_email_domain_candidate(profile: dict[str, Any]) -> str | None:
     if not domain or domain in GENERIC_MAIL_DOMAINS or "." not in domain:
         return None
     return f"https://www.{domain}"
+def registry_contact_counts(bulk_path, profiles):
+    """Count reuse of the selected companies' contacts in the registry snapshot."""
+    from .sampling import iter_bulk
+
+    contacts_by_org = {
+        p["organisation_number"]: registry_contact_keys(
+            ((p.get("evidence") or {}).get("registry") or {}).get("value") or {}
+        )
+        for p in profiles
+    }
+    owners = {key: set() for keys in contacts_by_org.values() for key in keys}
+    if not owners:
+        return {}
+    for row in iter_bulk(bulk_path):
+        raw = row["raw"]
+        owner = str(raw.get("overordnetEnhet") or row["organisation_number"])
+        if owner:
+            for key in registry_contact_keys(raw) & owners.keys():
+                if len(owners[key]) < 5:
+                    owners[key].add(owner)
+    return {
+        org: sorted(key for key in keys if owners[key] == {org})
+        for org, keys in contacts_by_org.items() if keys
+    }
+
+
+def registry_contact_keys(record: dict) -> set[str]:
+    email = str(record.get("epostadresse") or "").strip().casefold()
+    domain = email.rpartition("@")[2]
+    keys = {f"email:{domain}"} if domain and domain not in GENERIC_MAIL_DOMAINS and "@" in email else set()
+    for field in ("telefon", "mobil"):
+        digits = re.sub(r"\D", "", str(record.get(field) or ""))
+        if len(digits) == 8 or re.fullmatch(r"(?:00)?47\d{8}", digits):
+            keys.add(f"phone:{digits[-8:]}")
+    return keys

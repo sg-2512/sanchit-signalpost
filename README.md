@@ -93,7 +93,7 @@ The local score reports are optimization proxies only. Their generated audit lab
 
 For a live benchmark, pass `--resume-mode refresh`. Use `--resume-mode revalidate` with a previous output directory to reuse verified website hints and refetch evidence. The default `reuse` mode can rebuild a saved snapshot and reports how many profiles came from that snapshot.
 
-Registered NAV consumers can supply `SIGNALPOST_NAV_FEED_TOKEN` and use `--nav-feed-cache` to retain a local cursor between runs. SignalPost checks each candidate vacancy live before publication.
+Registered NAV consumers can supply `SIGNALPOST_NAV_FEED_TOKEN` and use `--nav-feed-cache` to retain a local cursor between runs. A new index starts with a bounded scan of updates from the past 30 days. NAV links on verified careers pages can supply trading names or individual vacancy IDs. SignalPost checks each candidate through the authenticated feed for current status and the legal employer's organisation number before publication.
 
 Run `python -m strategies.freeze --verify` to compare the workspace source hashes with the manifest. Run `python -m strategies.freeze --verify --release` from a clean checkout to also verify that the manifest is committed at the current Git HEAD.
 

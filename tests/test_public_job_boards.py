@@ -108,6 +108,29 @@ def test_linked_board_advert_without_deadline_keeps_listing_evidence(board, fiel
                and e["content_sha256"] == hashlib.sha256(response).hexdigest() for e in envelope["evidence"])
 
 
+def test_company_careers_subdomain_retains_the_jobs_index_and_checks_employer():
+    portal = "https://jobb.example.no/"
+    index = portal + "jobs"
+    advert = index + "/123456-engineer"
+    date = (datetime.now(timezone.utc).date() + timedelta(days=3)).isoformat()
+    metadata = {"@type": "JobPosting", "title": "Senior Software Engineer", "validThrough": date,
+                "hiringOrganization": {"name": "Example"}}
+    pages = {portal + "robots.txt": b"User-agent: *\nAllow: /", portal: b'<a href="/jobs">Open positions</a>',
+             index: f'<a href="{advert}">Senior Software Engineer</a>'.encode(),
+             advert: (f'<script type="application/ld+json">{json.dumps(metadata)}</script><main>'
+                      f'Example AS invites you to apply now for this role. {"Build new company products. " * 8}</main>').encode()}
+    with patch("norway_company_agent.connectors.ats_discovery._read_job_source", side_effect=lambda url, *_: pages[url]):
+        jobs = verified_career_jobs([{"url": portal, "source_url": "https://example.no/karriere"}], site_url="https://example.no",
+                                    company_name="Example AS", org="923609016", subunit_orgs=(),
+                                    budget=BudgetTracker(max_requests=20), max_requests=6)
+    job, = jobs
+    assert job["career_source_url"] == index
+    assert job["active_listing"]["content_sha256"] == hashlib.sha256(pages[index]).hexdigest()
+    kwargs = dict(org="923609016", company_name="Example AS", site_url="https://example.no/", site_publishable=True)
+    assert validate_job_item(job, **kwargs)[0]
+    assert not validate_job_item({**job, "employer_org": "111111111"}, **kwargs)[0]
+
+
 def test_board_discovery_rejects_hidden_wrong_tenant_and_unsafe_urls():
     board = "https://jobs.ashbyhq.com/example"
     rows = [

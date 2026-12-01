@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 PLATFORMS = {
     "company_site",
+    "arbeidstilsynet",
     "google_places",
     "linkedin",
     "facebook",
@@ -57,6 +58,7 @@ SIGNAL_TYPES = {
 # published or earn competition points until the organiser accepts its rights/reliability path.
 PUBLISHABLE_ACQUISITION_MODES = {
     "official_api",
+    "official_open_data_file",
     "licensed_api",
     "company_authorized_export",
     "permitted_public_page",

@@ -128,6 +128,7 @@ def assess_website_identity(profile: dict[str, Any]) -> dict[str, Any]:
     email_val = str(reg_val.get("epostadresse") or profile.get("email") or "")
     email_domain = email_val.split("@")[1].lower() if "@" in email_val else ""
     org_form = str(profile.get("legal_form") or reg_val.get("organisasjonsform.kode") or (reg_val.get("organisasjonsform") or {}).get("kode") or "").upper()
+    is_business_sports_club = is_business_sports_club and org_form not in {"AS", "ASA", "ANS", "DA", "ENK", "NUF"}
     is_co_op = org_form in {"SAM", "BRL", "BOL", "BA", "SA", "ESEK"}
 
     reg_hjemmeside = str(reg_val.get("hjemmeside") or profile.get("website") or "").lower()
@@ -394,6 +395,60 @@ def assess_social_identity(profile: dict[str, Any], link: dict[str, str]) -> dic
     }
 
 
+def verified_site_social_links(profile: dict[str, Any]) -> list[dict[str, str]]:
+    from .website import normalize_social_url
+
+    website = (profile.get("evidence") or {}).get("website") or {}
+    value = website.get("value") or {}
+    site_url = published_website_url(website)
+    if not site_url or not website.get("retrieved_at"):
+        return []
+    site = urllib.parse.urlsplit(site_url)
+    site_host = (site.hostname or "").removeprefix("www.")
+    domain = _TLD_EXTRACT(site_host).domain
+    name = "".join(_tokens(profile.get("name")))
+    handles = {name, "".join(_tokens(domain))}
+    handles.discard("")
+    snapshots = {(website.get("source_url"), website.get("content_sha256"))}
+    snapshots.add((site_url, website.get("content_sha256")))
+    snapshots.update((p.get("url"), p.get("content_sha256")) for p in value.get("pages") or [])
+    accepted = {}
+    for link in value.get("discovered_social_links") or value.get("social_links") or []:
+        source_url = str(link.get("source_url") or "")
+        digest = str(link.get("content_sha256") or "")
+        if (source_url, digest) not in snapshots or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            continue
+        source = urllib.parse.urlsplit(source_url)
+        if (source.hostname or "").removeprefix("www.") != site_host:
+            continue
+        raw_url = str(link.get("url") or "")
+        normalized = normalize_social_url(raw_url)
+        if not normalized:
+            continue
+        platform, url = normalized["platform"], normalized["url"]
+        parts = urllib.parse.urlsplit(url).path.strip("/").split("/")
+        if len(parts) != 1 and not (len(parts) == 2 and (
+            (platform == "facebook" and parts[0] == "p") or
+            (platform == "linkedin" and parts[0] == "company") or
+            (platform == "youtube" and parts[0] in {"c", "user"})
+        )):
+            continue
+        handle = urllib.parse.unquote(parts[-1]).removeprefix("@")
+        if platform == "facebook":
+            if len(parts) == 2:
+                handle = re.sub(r"-\d{5,}$", "", handle)
+            if handle.removeprefix("www.") == site_host:
+                handle = domain
+        if len(name) < 3 or "".join(_tokens(handle)) not in handles:
+            continue
+        accepted[url] = {
+            "platform": platform, "url": url, "source_url": source_url,
+            "content_sha256": digest, "retrieved_at": website["retrieved_at"],
+            "relationship_scope": "verified_company_site_link",
+        }
+    return list(accepted.values())
+
+
 def _declared_operator_conflict(profile: dict[str, Any], value: dict[str, Any]) -> dict[str, str] | None:
     """Find a different legal entity explicitly acting as operator on a legal page."""
     target = str(profile.get("name") or "")
@@ -492,7 +547,7 @@ def _has_legal_operator_proof(profile: dict[str, Any], value: dict[str, Any]) ->
     for index, page in enumerate(pages):
         identity_text = str(page.get("identity_text_excerpt") or "")
         for match in re.finditer(
-            r"\b(?:org\.?\s*(?:nr\.?|nummer|no\.?)|organisasjonsnummer|foretaks\s*(?:nr\.?|nummer)|organi[sz]ation\s+number|reg(?:istration)?\.?\s*(?:no\.?|number)|VAT\s*(?:no\.?|number)|MVA|EHF[ -]faktura\s*:\s*ELMA)\s*[:.]?\s*(?:NO\s*)?((?:\d[\s.\u00a0-]*){8}\d)(?!\d)",
+            r"\b(?:org\.?\s*(?:nr\.?|nummer|no\.?|(?=:))|organisasjonsnummer|foretaks\s*(?:nr\.?|nummer)|organi[sz]ation\s+number|reg(?:istration)?\.?\s*(?:no\.?|number)|VAT\s*(?:no\.?|number)|MVA|EHF[ -]faktura\s*:\s*ELMA)\s*[:.]?\s*(?:NO\s*)?((?:\d[\s.\u00a0-]*){8}\d)(?!\d)",
             identity_text,
             re.I,
         ):
@@ -555,6 +610,373 @@ def _has_legal_operator_proof(profile: dict[str, Any], value: dict[str, Any]) ->
     return False
 
 
+def _site_privacy_operator_proof(profile: dict[str, Any], value: dict[str, Any]) -> dict[str, str] | None:
+    """Recognize a legal entity declaring that it operates the browsed store."""
+    registry = ((profile.get("evidence") or {}).get("registry_live") or {})
+    entity = registry.get("value") or {}
+    org = str(profile.get("organisation_number") or "")
+    names = re.findall(r"[^\W_]+", str(entity.get("navn") or entity.get("name") or ""))
+    if (not re.fullmatch(r"\d{9}", org) or registry.get("status") != "available"
+            or registry.get("source_type") != "official_registry_live"
+            or str(entity.get("organisasjonsnummer") or entity.get("organisation_number")) != org
+            or len(names) < 3 or names[-1].upper() not in {"AS", "ASA", "SA"}):
+        return None
+    legal_name = r"[\W_]+".join(map(re.escape, names))
+    declaration = re.compile(
+        rf"(?<!\w){legal_name}(?:\s*/\s*[^()\n]{{1,70}})?"
+        r"\s*\([^)]{0,100}\b(?:vi|oss)\b[^)]{0,100}\)\s+samler\s+inn\b[^.]{0,100}\bpersonopplysninger"
+        r"[^.]{0,100}\b(?:nettsiden|nettstedet)\s+vår(?:t)?\s*,?\s*(?:eller\s+)?handler\s+i\s+(?:nettbutikken|vår\s+nettbutikk)\b",
+        re.I,
+    )
+    host = (urllib.parse.urlsplit(str(value.get("final_url") or "")).hostname or "").removeprefix("www.")
+    for page in value.get("pages") or []:
+        url = str(page.get("url") or "")
+        parsed = urllib.parse.urlsplit(url)
+        digest = str(page.get("content_sha256") or "")
+        if (parsed.scheme != "https" or not host or (parsed.hostname or "").removeprefix("www.") != host
+                or not re.search(r"/(?:privacy-policy|personvern(?:erklæring|erklaering)?)/?$", urllib.parse.unquote(parsed.path), re.I)
+                or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            continue
+        text = str(page.get("visible_text_excerpt") or "")
+        matches = list(declaration.finditer(text))
+        if len(matches) == 1 and not (_find_org_numbers(text) - {org}):
+            return {"source_url": url, "content_sha256": digest, "literal_excerpt": matches[0][0],
+                    "method": "site_privacy_operator_declaration"}
+    return None
+
+
+def _labelled_registration_proof(profile: dict, value: dict) -> dict | None:
+    org = str(profile.get("organisation_number") or "")
+    if not re.fullmatch(r"\d{9}", org):
+        return None
+    host = urllib.parse.urlsplit(str(value.get("final_url") or "")).hostname
+    digits = r"[\s.\-]*".join(org)
+    pattern = re.compile(
+        rf"(?<!\w)(?:(?:org\.?\s*(?:nr\.?|nummer|(?=:))|organisasjonsnummer|VAT(?:\s+(?:no\.?|number))?)"
+        rf"\s*[:.]?\s*(?:NO\s*)?{digits}(?!\d)|NO\s*{digits}\s*MVA\b)", re.I,
+    )
+    for page in (value, *(value.get("pages") or [])):
+        url = str(page.get("url") or page.get("final_url") or "")
+        digest = str(page.get("content_sha256") or "")
+        if not host or urllib.parse.urlsplit(url).hostname != host or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            continue
+        excerpt = str(page.get("identity_text_excerpt") or "")
+        if match := pattern.search(excerpt):
+            return {"source_url": url, "content_sha256": digest, "literal_excerpt": match[0]}
+    return None
+
+
+def _registry_acronym_footer_proof(profile: dict, value: dict) -> dict | None:
+    """Recognise a registry-listed site that labels its own number with its registered acronym."""
+    registry = (profile.get("evidence") or {}).get("registry_live") or {}
+    record = registry.get("value") or {}
+    org = str(profile.get("organisation_number") or "")
+    registered_name = str(record.get("navn") or record.get("name") or "")
+    acronym = re.match(r"^([A-Z]{3,10})\s+\(", registered_name)
+    if (registry.get("status") != "available" or not re.fullmatch(r"\d{9}", org)
+            or str(record.get("organisasjonsnummer") or record.get("organisation_number")) != org or not acronym):
+        return None
+    acronym = acronym[1]
+    root = str(value.get("final_url") or "")
+    host = (urllib.parse.urlsplit(root).hostname or "").removeprefix("www.")
+    declared = str(record.get("website") or record.get("hjemmeside") or "")
+    declared_host = urllib.parse.urlsplit(declared if "://" in declared else f"https://{declared}").hostname or ""
+    if not host or host != declared_host.removeprefix("www.") or not host.startswith(acronym.lower() + "."):
+        return None
+    pattern = re.compile(
+        rf"\b(?:org\.?\s*(?:nr\.?|nummer)|organisasjonsnummer)\s*{acronym}\s*[:.]?\s*"
+        + r"[\s.\-]*".join(org) + r"(?!\d)", re.I,
+    )
+    for page in (value, *(value.get("pages") or [])):
+        text = str(page.get("identity_text_excerpt") or "")
+        url = str(page.get("url") or page.get("final_url") or "")
+        digest = str(page.get("content_sha256") or "")
+        if (urllib.parse.urlsplit(url).hostname or "").removeprefix("www.") != host or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            continue
+        if (match := pattern.search(text)) and _find_org_numbers(text) == {org}:
+            return {"source_url": url, "content_sha256": digest, "literal_excerpt": match[0],
+                    "method": "registered_site_acronym_footer"}
+    return None
+
+
+def _distinct_registry_contact_proof(profile: dict, value: dict) -> dict | None:
+    from .discovery import registry_contact_keys
+
+    org = str(profile.get("organisation_number") or "")
+    registry = (profile.get("evidence") or {}).get("registry_live") or {}
+    record = registry.get("value") or {}
+    if registry.get("status") != "available" or str(record.get("organisation_number") or record.get("organisasjonsnummer")) != org:
+        return None
+    distinct = set(profile.get("distinct_registry_contacts") or []) & registry_contact_keys(record)
+    if not distinct:
+        return None
+    reg_site = str(record.get("website") or record.get("hjemmeside") or "")
+    host = registered_domain(str(value.get("final_url") or ""))
+    if not host or registered_domain(reg_site if "://" in reg_site else f"https://{reg_site}") != host:
+        return None
+    address = record.get("forretningsadresse") or record.get("business_address") or {}
+    street = address.get("adresse") or []
+    postal_code = str(address.get("postnummer") or "")
+    legal_tokens = _tokens(profile.get("name"))
+    if not street or not re.fullmatch(r"\d{4}", postal_code) or not legal_tokens:
+        return None
+    street_text = " ".join(street) if isinstance(street, list) else str(street)
+    for page in value.get("pages") or []:
+        url = str(page.get("url") or "")
+        digest = str(page.get("content_sha256") or "")
+        if registered_domain(url) != host or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            continue
+        snippet = str(page.get("identity_text_excerpt") or "")
+        words = " ".join(_tokens(snippet))
+        if (" ".join(legal_tokens) not in words or " ".join(_tokens(street_text)) not in words
+                or not re.search(rf"\b{postal_code}\b", words)):
+            continue
+        if any(re.sub(r"\D", "", number) != org for number in re.findall(
+            r"(?:org\.?\s*(?:nr\.?|nummer)|organisasjonsnummer)\s*[:.]?\s*((?:\d[\s.\-]*){8}\d)(?!\d)", snippet, re.I,
+        )):
+            continue
+        for key in sorted(distinct):
+            kind, contact = key.split(":", 1)
+            if kind == "email" and contact != host:
+                continue
+            pattern = (rf"\b[\w.+-]+@{re.escape(contact)}\b" if kind == "email"
+                       else r"(?<!\d)" + r"[\s.\-]*".join(contact) + r"(?!\d)")
+            if match := re.search(pattern, snippet, re.I):
+                start, end = max(0, match.start() - 150), match.end() + 150
+                return {"source_url": url, "content_sha256": digest,
+                        "literal_excerpt": snippet[start:end], "method": "distinct_registered_contact"}
+    return None
+
+
+_OPERATOR_POLICY_PATH = re.compile(
+    r"/(?:privacy|personvern|terms|vilk[aå]r|legal|salgsbetingelser|kj[oø]psbetingelser)(?:[-_/.]|$)", re.I,
+)
+_OPERATOR_ACTION = (
+    r"(?:is responsible for|er ansvarlig for|operates?|runs?|driver|drifter|eier)"
+    r"\s+(?:this\s+(?:website|site)|(?:dette|denne)\s+nettstedet?|"
+    r"(?:the\s+)?(?:https?://|www\.)(?P<site_host>[a-z0-9.-]+\.[a-z]{2,})(?![\w-]))"
+)
+
+
+def _operator_name_pattern(name: str, *, legal_suffix: bool) -> str:
+    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", name).casefold())
+    if not legal_suffix and words and words[-1] in {"as", "asa", "ans", "da", "enk", "sa", "nuf"}:
+        words.pop()
+    if len("".join(words)) < 6:
+        return ""
+    separator = r"[\W_]+" if legal_suffix else r"[\s.\-‐–&]*"
+    return r"(?<!\w)" + separator.join(map(re.escape, words)) + r"(?!\w)"
+
+
+def _corroborate_registered_site_operator(profile: dict, value: dict) -> dict | None:
+    """Verify a registry-declared host using its captured operator or contact block."""
+    registry = (profile.get("evidence") or {}).get("registry_live") or {}
+    record = registry.get("value") or {}
+    org = str(profile.get("organisation_number") or "")
+    if registry.get("status") != "available" or str(record.get("organisation_number") or record.get("organisasjonsnummer")) != org:
+        return None
+    declared = str(record.get("website") or record.get("hjemmeside") or "")
+    url = str(value.get("final_url") or "")
+    declared_url = urllib.parse.urlsplit(declared if "://" in declared else f"https://{declared}")
+    final_url = urllib.parse.urlsplit(url)
+    host = (final_url.hostname or "").removeprefix("www.")
+    home_paths = {"", "nb", "no", "nn", "en", "en-us", "en-gb"}
+    if (not host or host != (declared_url.hostname or "").removeprefix("www.")
+            or declared_url.path.strip("/").casefold() not in home_paths or declared_url.query
+            or final_url.path.strip("/").casefold() not in home_paths or final_url.query):
+        return None
+    name = str(profile.get("name") or "")
+    legal = _operator_name_pattern(name, legal_suffix=True)
+    brand = _operator_name_pattern(name, legal_suffix=False)
+    if not legal or not brand:
+        return None
+    title = re.split(r"\s+(?:[-–—|·])\s+", str(value.get("title") or ""), maxsplit=1)[0].strip()
+    home_names_an_operator = bool(re.fullmatch(r"[\w .&,'-]+\s+(?:AS|ASA|AB|Ltd|Limited|SA|NUF)", title, re.I))
+    allow_contact_proof = not home_names_an_operator or bool(re.fullmatch(legal, title, re.I))
+
+    declaration = re.compile(
+        rf"{legal}(?:\s*,\s*(?:Norway|Norge))?(?:\s*,)?(?:\s*\([^\n)]{{1,90}}\))?\s+{_OPERATOR_ACTION}", re.I,
+    )
+    declared_email = str(record.get("epostadresse") or "").strip()
+    phones = [re.sub(r"\D", "", str(record.get(key) or "")) for key in ("telefon", "mobil")]
+    phones = [number[-8:] for number in phones if len(number) == 8 or re.fullmatch(r"(?:00)?47\d{8}", number)]
+    address = record.get("forretningsadresse") or record.get("business_address") or {}
+    street_lines = address.get("adresse") or []
+    street = " ".join(street_lines) if isinstance(street_lines, list) else str(street_lines)
+    postal_code = str(address.get("postnummer") or "")
+    address_tokens = re.findall(r"[^\W_]+", street)
+    street_pattern = r"[\W_]+".join(map(re.escape, address_tokens))
+    address_pattern = (
+        rf"(?<!\w){street_pattern}[\W_]+{postal_code}(?!\d)"
+        if len(address_tokens) >= 2 and re.fullmatch(r"\d{4}", postal_code) else ""
+    )
+    pages = (value, *(value.get("pages") or []))
+    for page in pages:
+        if _find_org_numbers(str(page.get("identity_text_excerpt") or "")) - {org}:
+            return None
+    for page in pages:
+        source = str(page.get("url") or page.get("final_url") or "")
+        parsed = urllib.parse.urlsplit(source)
+        digest = str(page.get("content_sha256") or "")
+        if (parsed.hostname or "").removeprefix("www.") != host or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            continue
+        if _OPERATOR_POLICY_PATH.search(parsed.path):
+            for key in ("main_text_excerpt", "visible_text_excerpt"):
+                text = unicodedata.normalize("NFKC", str(page.get(key) or ""))
+                if match := declaration.search(text):
+                    # A declaration that names a different domain concerns another website.
+                    linked_host = match["site_host"]
+                    if linked_host and linked_host.casefold().removeprefix("www.") != host:
+                        continue
+                    return {"source_url": source, "content_sha256": digest,
+                            "literal_excerpt": match[0], "method": "registered_site_operator_declaration"}
+        if not allow_contact_proof:
+            continue
+        contact_page_names_company = (
+            bool(re.search(r"/(?:kontakt(?:-oss)?|contact(?:-us)?|om-oss|about(?:-us)?)/?$", parsed.path, re.I))
+            and bool(re.search(rf"^\s*(?:Om oss\s+|About us\s+)?{legal}",
+                               str(page.get("main_text_excerpt") or ""), re.I))
+        )
+        for line in str(page.get("identity_text_excerpt") or "").splitlines():
+            normalized = unicodedata.normalize("NFKC", line)
+            contacts = [(normalized[max(0, match.start() - 220):match.end() + 220], True)
+                        for match in re.finditer(brand, normalized, re.I)]
+            if contact_page_names_company and len(normalized) <= 500:
+                contacts.append((normalized, False))
+            for contact, has_local_name in contacts:
+                exact_address = bool(address_pattern and re.search(address_pattern, contact, re.I))
+                exact_mailbox = (
+                    declared_email.lower().endswith("@" + host)
+                    and re.search(rf"(?<![\w.+-]){re.escape(declared_email)}(?![\w.+-])", contact, re.I)
+                )
+                exact_phone = any(re.search(
+                    r"(?<!\d)" + r"[\s.\-]*".join(phone) + r"(?!\d)", contact,
+                ) for phone in phones)
+                if (exact_address and has_local_name) or (exact_mailbox and exact_phone):
+                    return {"source_url": source, "content_sha256": digest,
+                            "literal_excerpt": contact, "method": "registered_site_contact_block"}
+    return None
+
+
+def _corroborate_branded_site(profile: dict, value: dict) -> dict | None:
+    """Match an operator's own branding and details against its current registry records."""
+    evidence = profile.get("evidence") or {}
+    registry = evidence.get("registry_live") or {}
+    record = registry.get("value") or {}
+    org = str(profile.get("organisation_number") or "")
+    name = str(record.get("navn") or record.get("name") or "")
+    if (not org or registry.get("source_type") != "official_registry_live" or registry.get("status") != "available"
+            or str(record.get("organisasjonsnummer") or record.get("organisation_number") or "") != org):
+        return None
+    legal = _operator_name_pattern(name, legal_suffix=True)
+    brand = _operator_name_pattern(name, legal_suffix=False)
+    home = urllib.parse.urlsplit(str(value.get("final_url") or ""))
+    host = (home.hostname or "").removeprefix("www.")
+    if not brand or home.scheme != "https" or not host or home.query or home.path.strip("/").lower() not in {"", "no", "nb", "nn", "en"}:
+        return None
+    declared = str(record.get("website") or record.get("hjemmeside") or "")
+    declared_home = urllib.parse.urlsplit(declared if "://" in declared else f"https://{declared}")
+    registered_home = (host == (declared_home.hostname or "").removeprefix("www.")
+                       and not declared_home.query and declared_home.path.strip("/").lower() in {"", "no", "nb", "nn", "en"})
+    domain_label = _TLD_EXTRACT(host).domain
+    if not registered_home and (registered_domain(home.geturl()) != host or not re.fullmatch(brand, domain_label, re.I)):
+        return None
+
+    pages = value.get("pages") or []
+    home_page = next((p for p in pages if str(p.get("url") or "").rstrip("/") == home.geturl().rstrip("/")), {})
+    titles = (value.get("title"), home_page.get("heading"))
+    named_homepage = any(re.search(brand, str(title or ""), re.I) for title in titles)
+    named_registered_host = registered_home and re.search(r"(?<!\w)" + re.escape(host.split(".")[0]) + r"(?!\w)", name, re.I)
+    if not named_homepage and not named_registered_host:
+        return None
+    headline_operator = re.split(r"\s+[-–—|·]\s+", str(value.get("title") or ""), maxsplit=1)[0].strip()
+    if (re.fullmatch(r"[\w .&,'-]+\s+(?:AS|ASA|AB|LTD|LIMITED|SA|NUF)", headline_operator, re.I)
+            and not re.fullmatch(legal, headline_operator, re.I)):
+        return None
+
+    roles = evidence.get("roles") or {}
+    executives = [str(role["name"]) for role in (roles.get("value") or {}).get("roles", [])
+                  if role.get("role_code") == "DAGL" and not role.get("inactive") and isinstance(role.get("name"), str)
+                  and len(str(role["name"]).split()) >= 2] if roles.get("status") == "available" else []
+    locations = evidence.get("locations") or {}
+    addresses = [("registry_live", record.get("forretningsadresse") or record.get("business_address") or {})]
+    own_numbers = {org}
+    if locations.get("status") == "available":
+        for unit in (locations.get("value") or {}).get("locations", []):
+            if legal and re.fullmatch(legal, str(unit.get("name") or ""), re.I):
+                addresses.append(("locations", unit.get("address") or {}))
+                own_numbers.add(str(unit.get("organisation_number") or ""))
+    phones = {re.sub(r"\D", "", str(record.get(key) or "")) for key in ("telefon", "mobil")}
+    phone_pattern = "|".join(r"[\s.\-]*".join(phone[-8:]) for phone in sorted(phones)
+                             if len(phone) == 8 or re.fullmatch(r"(?:00)?47\d{8}", phone))
+    email = str(record.get("epostadresse") or "").strip()
+
+    # Another registered operator in the site identity blocks this route.
+    if any(_find_org_numbers(str(page.get("identity_text_excerpt") or "")) - own_numbers for page in pages):
+        return None
+    for page in pages:
+        url = str(page.get("url") or "")
+        parsed = urllib.parse.urlsplit(url)
+        digest = str(page.get("content_sha256") or "")
+        if (parsed.scheme != "https" or (parsed.hostname or "").removeprefix("www.") != host
+                or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)):
+            continue
+        description = str(page.get("site_company_description") or "")
+        body = str(page.get("visible_text_excerpt") or description)
+        own_name = re.search(legal, body, re.I) if legal else None
+        phone_re = re.compile(rf"(?<!\d)(?:{phone_pattern})(?!\d)") if phone_pattern else None
+        phone = phone_re.search(body) if phone_re else None
+        mailbox = re.search(rf"(?<![\w.+-]){re.escape(email)}(?![\w.+-])", body, re.I) if "@" in email else None
+
+        def proof(match, *modules):
+            return {"source_url": url, "content_sha256": digest,
+                    "literal_excerpt": body[max(0, match.start() - 140):match.end() + 140],
+                    "method": "registered_company_site_details", "registry_modules": list(dict.fromkeys(("registry_live", *modules)))}
+
+        if registered_home and phone and mailbox and abs(phone.start() - mailbox.start()) <= 200:
+            return proof(phone)
+        if named_homepage and phone_re:
+            postal = record.get("postadresse") or {}
+            box = re.fullmatch(r"(?:postboks|p\.?\s*b\.?)\s*(\d+)", " ".join(postal.get("adresse") or []), re.I)
+            postcode = str(postal.get("postnummer") or "")
+            if box and re.fullmatch(r"\d{4}", postcode):
+                postal_match = re.search(rf"\b(?:postboks|p\.?\s*b\.?)\s*{box[1]}[\W_]+{postcode}(?!\d)", body, re.I)
+                if postal_match and phone_re.search(body, max(0, postal_match.start() - 140), postal_match.end() + 140):
+                    return proof(postal_match)
+        if own_name:
+            for executive in executives:
+                person = r"[\W_]+".join(map(re.escape, executive.split()))
+                zone_start = max(0, own_name.start() - 360)
+                person_match = re.search(rf"(?<!\w){person}(?!\w)", body[zone_start:own_name.end() + 360], re.I)
+                if not person_match or (description and not re.search(rf"\b(?:Ledet av|Led by)\s+{person}(?!\w)", description, re.I)):
+                    continue
+                result = proof(own_name, "roles")
+                result["literal_excerpt"] = body[min(own_name.start(), zone_start + person_match.start()):
+                                                 max(own_name.end(), zone_start + person_match.end())]
+                return result
+        for module, address in addresses:
+            street = " ".join(address.get("adresse") or [])
+            street_words = re.findall(r"[^\W_]+", street)
+            if len(street_words) < 2 or not any(re.search(r"\d", word) for word in street_words):
+                continue
+            street_pattern = r"[\W_]+".join(map(re.escape, street_words))
+            street_match = re.search(rf"(?<!\w){street_pattern}(?!\w)", body, re.I)
+            if not street_match:
+                continue
+            after_street = body[street_match.end():street_match.end() + 48]
+            postcode = str(address.get("postnummer") or "")
+            city = str(address.get("poststed") or "")
+            postcode_match = bool(re.fullmatch(r"\d{4}", postcode) and re.match(rf"[\W_]+{postcode}(?!\d)", after_street))
+            local_phone = phone_re and phone_re.search(body, max(0, street_match.start() - 140), street_match.end() + 140)
+            city_match = city and re.match(rf"[\W_]+\d{{4}}\s+{re.escape(city)}\b", after_street, re.I)
+            local_mailbox = mailbox and abs(mailbox.start() - street_match.start()) <= 180
+            local_brand = re.search(brand, body[max(0, street_match.start() - 180):street_match.end() + 180], re.I)
+            if (postcode_match and (own_name or (registered_home and local_brand and (local_mailbox or local_phone)))) \
+                    or (named_homepage and local_phone and city_match):
+                return proof(street_match, module)
+    return None
+
+
 def apply_website_identity_gate(
     profile: dict[str, Any], website: dict[str, Any], *, require_legal_operator: bool = False,
 ) -> dict[str, Any]:
@@ -567,10 +989,26 @@ def apply_website_identity_gate(
         value.pop("operator_proof", None)
         reasons = assessment.get("reasons", [])
         unusable_page = any(reason.startswith(("captured page is a parked", "captured URL redirected", "business sports-club")) for reason in reasons)
-        declaration = _registry_site_operator_declaration(profile, value) if not unusable_page else None
+        declaration = (_registry_site_operator_declaration(profile, value) or
+                       _registry_acronym_footer_proof(profile, value) or
+                       _site_privacy_operator_proof(profile, value) or
+                       _corroborate_branded_site(profile, value)) if not unusable_page else None
         exact = not unusable_page and bool(declaration or _has_legal_operator_proof(profile, value))
-        if declaration:
-            value["operator_proof"] = declaration
+        proof = declaration or (_labelled_registration_proof(profile, value) if exact else None)
+        if not exact and not unusable_page:
+            relationship = assessment.get("relationship")
+            if relationship not in {"corporate_group_parent", "public_brand_or_related_entity"} and (
+                relationship != "unrelated_or_confuser" or
+                reasons == ["registry-linked URL lacks strong exact-entity identity evidence"]
+            ):
+                proof = _corroborate_registered_site_operator(profile, value)
+            if not proof and relationship not in {
+                "corporate_group_parent", "public_brand_or_related_entity", "unrelated_or_confuser",
+            }:
+                proof = _distinct_registry_contact_proof(profile, value)
+            exact = bool(proof)
+        if proof:
+            value["operator_proof"] = proof
         assessment = {
             **assessment,
             "publishable": exact,
@@ -727,6 +1165,9 @@ def assess_entity_identity(
 
     # --- Factor 2: Legal name ---
     name_match = name_in_text(name, combined_text) if name else False
+    proof_method = (w_value.get("operator_proof") or {}).get("method")
+    if proof_method in {"registered_site_operator_declaration", "registered_site_contact_block", "registered_site_acronym_footer"}:
+        name_match = True
     if not name_match and orgnr_match and w_value.get("operator_proof"):
         name_match = _registry_site_operator_declaration(profile, w_value) is not None
     if not name_match and orgnr_match and len(core) == 1 and len(core[0]) >= 3:
@@ -780,7 +1221,19 @@ def assess_entity_identity(
 
     # Veto 1: Different 9-digit org number in evidence, target orgnr absent
     if org_digits and len(org_digits) == 9:
-        conflicting_orgs = found_orgs - allowed_orgs
+        # Bare nine-digit project figures can look like organisation numbers.
+        # Keep plausible numbers and numbers explicitly identified by the site.
+        explicitly_labelled = {
+            re.sub(r"\D", "", prefixed or suffixed)
+            for prefixed, suffixed in re.findall(
+                r"\b(?:org\.?\s*(?:nr\.?|nummer|(?=:))|organisasjonsnummer|vat|mva)"
+                r"\s*[:.]?\s*(?:NO\s*)?((?:\d[\s.\u00a0-]*){8}\d)(?!\d)"
+                r"|(?<!\w)((?:\d[\s.\u00a0-]*){8}\d)\s*MVA\b",
+                combined_text, re.I,
+            )
+        }
+        conflicting_orgs = {number for number in found_orgs - allowed_orgs if number in explicitly_labelled
+                            or (sum(int(digit) * weight for digit, weight in zip(number, (3, 2, 7, 6, 5, 4, 3, 2, 1))) % 11 == 0)}
         if conflicting_orgs and not (found_orgs & allowed_orgs):
             veto_reasons.append(f"different_org_number_in_evidence:{sorted(conflicting_orgs)}")
 
@@ -797,7 +1250,9 @@ def assess_entity_identity(
             if brand_tokens & other_toks:
                 other_entity_shares_brand = True
                 break
-        if other_entity_shares_brand and not name_match:
+        if other_entity_shares_brand and not name_match and not (
+            org_digits in found_orgs and _labelled_registration_proof(profile, w_value)
+        ):
             veto_reasons.append(f"different_legal_entity_in_evidence:{sorted(candidate_legal_entities)}")
 
     # Veto 3: Parked / for-sale domain
@@ -886,6 +1341,21 @@ def apply_entity_identity_gate(
     if require_legal_operator:
         website_gate = apply_website_identity_gate(profile, website, require_legal_operator=True)
         operator_assessment = website_gate["assessment"]
+        registry = ((profile.get("evidence") or {}).get("registry_live") or {}).get("value") or {}
+        declared = registry.get("hjemmeside") or registry.get("website")
+        if declared and operator_assessment.get("publishable"):
+            from .connectors.scoped_company_sources import assess_group_site_presence
+
+            value = website.get("value") or {}
+            for page in value.get("pages") or []:
+                scoped = assess_group_site_presence(page, declared_url=declared, org=str(profile.get("organisation_number") or ""),
+                                                    company=str(profile.get("name") or ""), registry=registry)
+                if scoped and scoped.get("shared_billing"):
+                    operator_assessment.update(publishable=False, status="related_or_uncertain", relationship="ambiguous_or_unproven",
+                                               reasons=["The site identifies multiple legal entities in a shared billing section"])
+                    value["social_links"] = []
+                    value["shared_billing"] = True
+                    break
         if not operator_assessment.get("publishable"):
             return website_gate
     temporary_profile = {**profile, "evidence": {**profile.get("evidence", {}), "website": website}}
@@ -896,6 +1366,12 @@ def apply_entity_identity_gate(
         else assess_website_identity(temporary_profile)
     )
     entity_assessment = assess_entity_identity(temporary_profile, evidence_items)
+    proof = value.get("operator_proof") or {}
+    if proof.get("method") in {
+        "distinct_registered_contact", "registered_site_operator_declaration", "registered_site_contact_block",
+        "site_privacy_operator_declaration", "registered_company_site_details",
+    } and not entity_assessment["veto_reasons"]:
+        entity_assessment = {**entity_assessment, "publishable": True, "status": "corroborated"}
     operator_conflict = _declared_operator_conflict(profile, value)
     if operator_conflict:
         reason = "A captured legal page names another platform operator"

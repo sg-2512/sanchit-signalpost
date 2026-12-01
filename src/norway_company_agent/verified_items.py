@@ -23,7 +23,7 @@ from typing import Any, Iterable
 _PATH_HUB_TOKENS = {
     "karriere", "career", "careers", "jobb", "jobs", "job", "stilling", "stillinger", "ledige-stillinger",
     "ledig-stilling", "vacancies", "vacancy", "work-with-us", "jobbe-hos-oss", "jobb-hos-oss", "rekruttering",
-    "open-positions", "positions", "search", "sok", "nyheter", "aktuelt", "news", "presse", "pressemeldinger",
+    "open-positions", "positions", "search", "sok", "nyheter", "nyhende", "aktuelt", "news", "presse", "pressemeldinger",
     "blogg", "blog", "media", "artikler", "articles", "siste-nytt", "innsikt", "om-oss", "about", "about-us",
     "kontakt", "contact", "en", "no", "nb", "nn", "se", "da", "de", "index", "home", "forside",
 }
@@ -108,7 +108,8 @@ def is_website_policy_page(url: str, title: str = "") -> bool:
 def is_recruitment_page_url(url: str) -> bool:
     return any(urllib.parse.unquote(part).casefold() in {
         "job", "jobs", "career", "careers", "jobb", "karriere", "stilling",
-        "stillinger", "ledige-stillinger", "vacancies", "recruitment",
+        "stillinger", "ledig-stilling", "ledige-stillinger", "vacancies", "recruitment",
+        "jobb-hos-oss", "jobbe-hos-oss", "work-with-us",
     } for part in path_segments(url))
 
 
@@ -151,12 +152,40 @@ def cision_release_channel(url: str) -> str | None:
     return match.group(1) if match else None
 
 
-def first_party_news_about_company(company_name: str, title: str, article_text: str) -> bool:
+def first_party_news_about_company(company_name: str, title: str, article_text: str, *, site_url: str = "",
+                                   registered_phone: str = "") -> bool:
     """An incidental recommendation at the end of an article does not make it company news."""
-    return name_in_text(company_name, article_text, allow_short_single_token=True) and (
-        name_in_text(company_name, title, allow_short_single_token=True)
-        or name_in_text(company_name, article_text[:1200], allow_short_single_token=True)
-    )
+    def in_story(name: str) -> bool:
+        return name_in_text(name, article_text, allow_short_single_token=True) and (
+            name_in_text(name, title, allow_short_single_token=True)
+            or name_in_text(name, article_text[:1200], allow_short_single_token=True)
+        )
+
+    if in_story(company_name):
+        return True
+    # A verified site can announce its own operational change in the first
+    # person. Require a registry-matched contact inside the article body.
+    phone = re.sub(r"\D", "", registered_phone)
+    if re.fullmatch(r"(?:0047|47)?\d{8}", phone):
+        digits = r"[\s.\-]*".join(phone[-8:])
+        if (re.search(r"\b(?:vi har|we have)\s+(?:utvida|utvidet|opna|åpna|åpnet|etablert|expanded|opened)\b", article_text[:550], re.I)
+                and re.search(rf"(?<!\d){digits}(?!\d)", article_text[:1200])):
+            return True
+    # BRREG can register the acronym followed by the expanded legal name.
+    alias = re.fullmatch(r"([A-ZÆØÅ]{3,8})\s*\(([^()]+)\)", company_name)
+    if not alias or registered_domain(site_url).split(".")[0] != alias[1].casefold():
+        return False
+    initials = "".join(word[0] for word in re.findall(r"[^\W\d_]+", alias[2])).upper()
+    return initials == alias[1] and in_story(alias[1])
+
+
+def registered_news_phone(profile: dict[str, Any]) -> str:
+    registry = (profile.get("evidence") or {}).get("registry_live") or {}
+    entity = registry.get("value") or {}
+    if (registry.get("status") == "available" and registry.get("source_type") == "official_registry_live"
+            and str(entity.get("organisasjonsnummer") or entity.get("organisation_number") or "") == profile.get("organisation_number")):
+        return str(entity.get("telefon") or entity.get("mobil") or "")
+    return ""
 
 
 def parse_iso_date(value: Any) -> date | None:
@@ -324,6 +353,15 @@ def validate_job_item(
         listing = item.get("active_listing") or {}
         ad_text = str(item.get("ad_text_excerpt") or "")
         today = datetime.now(timezone.utc).date()
+        employer_org = str(item.get("employer_org") or "")
+        employer_name = str(item.get("employer_name") or "")
+        if employer_org and employer_org not in {str(org), *map(str, subunit_orgs or ())}:
+            return False, "career_employer_org_mismatch"
+        if employer_name and not employer_org:
+            name = " ".join(company_name.casefold().split())
+            brand = re.sub(r"\s+(?:as|asa)$", "", name)
+            if " ".join(employer_name.casefold().split()) not in {name, brand, brand + " norge", brand + " norway"}:
+                return False, "career_employer_name_mismatch"
         if (not site_publishable or not site_domain or registered_domain(url) != site_domain
                 or registered_domain(career_url) != site_domain):
             return False, "company_site_not_verified"
@@ -337,8 +375,9 @@ def validate_job_item(
         if (len(ad_text) < 180 or not name_in_text(company_name, ad_text, allow_short_single_token=True)
                 or not any(term in ad_text.casefold() for term in ("søknad", "soknad", "søk her", "søk nå", "søk på stillingen", "apply", "application"))):
             return False, "company_not_named_in_active_ad"
-        closes = parse_iso_date(item.get("valid_through"))
-        if closes is not None and closes < today:
+        posted = parse_iso_date(item.get("published_at"))
+        closes = min(filter(None, (parse_iso_date(item.get("valid_through")), parse_iso_date(item.get("application_due")))), default=None)
+        if (closes is not None and closes < today) or (posted is not None and posted > today):
             return False, "career_ad_expired"
         return True, "verified_company_site_ad"
     if kind == "verified_career_ad":
@@ -393,27 +432,13 @@ def validate_job_item(
     if kind == "nav_ad" or host == "arbeidsplassen.nav.no":
         if not _NAV_AD_RE.match(url.split("?")[0].split("#")[0]):
             return False, "nav_not_single_ad"
-        match_type = str(item.get("match_type") or "")
-        if match_type == "nav_feed_employer_orgnr_match" and (
-            not item.get("employer_org") or not has_current_registered_nav_evidence(item)
-        ):
-            return False, "nav_current_registered_check_required"
         emp_org = str(item.get("employer_org") or "")
         sub_set = {str(s) for s in (subunit_orgs or ()) if s}
-        if emp_org:
-            if emp_org != str(org) and emp_org not in sub_set:
-                return False, "nav_employer_orgnr_mismatch"
-            return True, "nav_single_ad_exact_orgnr" if emp_org == str(org) else "nav_single_ad_subunit_orgnr"
-        emp_name = str(item.get("employer_name") or item.get("businessName") or "")
-        if emp_name:
-            if name_in_text(company_name, emp_name):
-                return True, match_type if match_type in {"nav_employer_orgnr_match", "nav_company_core_match", "nav_company_subunit_match"} else "nav_company_name_match"
-            return False, "nav_employer_name_mismatch"
-        if match_type in {"nav_employer_orgnr_match", "nav_company_core_match", "nav_company_subunit_match"}:
-            return True, match_type
-        if not emp_name and item.get("exact_entity"):
-            return True, "nav_single_ad_exact_entity"
-        return False, "nav_employer_unverified"
+        if not emp_org or not has_current_registered_nav_evidence(item):
+            return False, "nav_current_registered_check_required"
+        if emp_org != str(org) and emp_org not in sub_set:
+            return False, "nav_employer_orgnr_mismatch"
+        return True, "nav_single_ad_exact_orgnr" if emp_org == str(org) else "nav_single_ad_subunit_orgnr"
 
     if host == "finn.no" or host.endswith(".finn.no"):
         if "finnkode=" not in url and "/stilling/" not in url:
@@ -424,12 +449,6 @@ def validate_job_item(
             if emp_org != str(org) and emp_org not in sub_set:
                 return False, "finn_employer_orgnr_mismatch"
             return True, "finn_single_ad_exact_orgnr"
-        emp_name = str(item.get("employer_name") or "")
-        if emp_name and name_in_text(company_name, emp_name):
-            return True, "finn_company_name_match"
-        tokens = brand_tokens(company_name, site_url)
-        if any(tok in title.lower() for tok in tokens if len(tok) >= 4):
-            return True, "finn_brand_match"
         return False, "finn_employer_unverified"
 
     if is_hub_url(url):
@@ -478,6 +497,12 @@ def validate_news_item(
         return False, "website_policy_page_not_news"
     if len(title) < 8 or title.casefold() in GENERIC_NEWS_TITLES:
         return False, "generic_title"
+    if re.search(
+        r"^(?:hvordan|slik|how\s+(?:to|do\s+(?:i|you)))\s+(?:kan\s+(?:du|jeg)\s+|du\s+)?"
+        r"(?:ettergå|sjekk(?:e|er)?|les(?:e|er)?|betal(?:e|er)?|forstå(?:r)?|finn(?:e|er)?|check|read|pay|understand|find)"
+        r"\b.{0,38}\b(?:faktura\w*|invoice\w*|bill\b)", title, re.I,
+    ):
+        return False, "customer_help_article_not_news"
     if not item.get("content_sha256"):
         return False, "no_evidence_hash"
     host = host_of(url)

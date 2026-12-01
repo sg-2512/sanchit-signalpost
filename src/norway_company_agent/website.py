@@ -6,6 +6,7 @@ import re
 import socket
 import ssl
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -13,7 +14,7 @@ from dataclasses import dataclass
 from contextvars import ContextVar
 from typing import Any
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 
 from bs4 import BeautifulSoup
@@ -22,9 +23,9 @@ from protego import Protego
 import tldextract
 import trafilatura
 
-from .evidence import evidence
+from .evidence import evidence, utc_now
 from .public_http import assert_public_url, connect_public_socket, public_opener
-from .verified_items import cision_release_channel, is_hub_url, is_recruitment_page_url, is_website_policy_page, parse_iso_date
+from .verified_items import cision_release_channel, first_party_news_about_company, is_generic_job_title, is_hub_url, is_recruitment_page_url, is_website_policy_page, parse_iso_date
 
 USER_AGENT = "builderr-signalpost-poc/0.1 (+https://builderr.ai)"
 SOCIAL_HOSTS = {
@@ -69,7 +70,16 @@ class WebsiteBudgetHandler(urllib.request.BaseHandler):
     def http_request(self, request: Any) -> Any:
         context = _REQUEST_CONTEXT.get()
         if context is not None:
-            if not context["budget"].try_start_request():
+            budget = context["budget"]
+            remaining_seconds = getattr(budget, "remaining_seconds", None)
+            if remaining_seconds is not None:
+                remaining = remaining_seconds()
+                if remaining <= 0:
+                    raise urllib.error.URLError("website time budget exhausted")
+                timeout = getattr(request, "timeout", None)
+                if timeout is not None:
+                    request.timeout = min(timeout, remaining) if isinstance(timeout, (int, float)) else remaining
+            if not budget.try_start_request():
                 raise urllib.error.URLError("website request budget exhausted")
             context["requests"] += 1
         return request
@@ -94,7 +104,13 @@ def normalize_homepage(value: str | None) -> str | None:
     parsed = urllib.parse.urlparse(value)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return None
-    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, parsed.path or "/", "", "", ""))
+    # An organisation can register a locator or directory URL whose query
+    # selects the actual local business. Preserve selectors and drop tracking.
+    query = "&".join(part for part in parsed.query.split("&") if part and not (
+        (key := urllib.parse.unquote_plus(part.partition("=")[0]).casefold()).startswith("utm_")
+        or key in {"fbclid", "gclid", "msclkid", "mc_cid", "mc_eid"}
+    ))
+    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, parsed.path or "/", parsed.params, query, ""))
 
 
 _TLD_EXTRACTOR = tldextract.TLDExtract(cache_dir=None, suffix_list_urls=())
@@ -120,11 +136,11 @@ def _site_identity_text(soup: BeautifulSoup) -> str:
     blocks = soup.select("footer, [role='contentinfo'], address")[:12]
     snippets = [block.get_text(" ", strip=True)[:1600] for block in blocks]
     legal_label = re.compile(
-        r"\b(?:org\.?\s*(?:nr|nummer|no\.?)|organisasjonsnummer|foretaks\s*(?:nr|nummer)|organi[sz]ation\s+number|reg(?:istration)?\.?\s*(?:no\.?|number)|VAT\s*(?:no|number)|MVA\b|EHF[ -]faktura\s*:\s*ELMA)",
+        r"\b(?:org\.?\s*(?:nr|nummer|no\.?|:)|organisasjonsnummer|foretaks\s*(?:nr|nummer)|organi[sz]ation\s+number|reg(?:istration)?\.?\s*(?:no\.?|number)|company\s+(?:registration\s+)?(?:no\.?|number)|VAT(?:\s*(?:no|number))?\s*[:.]?\s*(?:NO\s*)?\d|MVA\b|EHF[ -]faktura\s*:\s*ELMA)",
         re.I,
     )
     formatted_number = re.compile(r"(?<!\d)\d{3}[\s.\u00a0-]*\d{3}[\s.\u00a0-]*\d{3}(?!\d)")
-    for block in soup.select("p, address, li, td"):
+    for block in soup.select("p, address, li, td, dt, dd"):
         text = block.get_text(" ", strip=True)
         if len(text) <= 1200 and legal_label.search(text):
             if text not in snippets:
@@ -134,7 +150,7 @@ def _site_identity_text(soup: BeautifulSoup) -> str:
     for node in soup.find_all(string=legal_label):
         parent = node.parent
         for _ in range(4):
-            if parent is None or parent.name in {"body", "html"}:
+            if parent is None or parent.name in {"body", "html", "script", "style"}:
                 break
             text = parent.get_text(" ", strip=True)
             if len(text) <= 1200 and formatted_number.search(text):
@@ -143,6 +159,69 @@ def _site_identity_text(soup: BeautifulSoup) -> str:
                 break
             parent = parent.parent
     return "\n".join(snippets)[:10000]
+
+
+_STORE_TERMS_PATH = re.compile(
+    r"(?:^|/)(?:legal-notice|salgsbetingelser|salgsvilkår|salgsvilkar|kjøpsvilkår|kjopsvilkar|"
+    r"handelsbetingelser|kjøpsbetingelser|kjopsbetingelser|forretningsbetingelser|"
+    r"(?:terms|vendor-terms|vilkår|vilkar)(?:-(?:and-)?(?:conditions|of-sale|of-service|of-use|betingelser))?)"
+    r"(?:/|\.|$)", re.I,
+)
+_STORE_TERMS_LABEL = re.compile(
+    r"\b(?:terms\s*(?:and|&)\s*conditions|terms of sale|salgsbetingelser|salgsvilkår|"
+    r"handelsbetingelser|kjøpsbetingelser|kjøpsvilkår)\b", re.I,
+)
+_BRANCH_PATH = re.compile(
+    r"(?:^|/)(?:verksteder?|butikker?|avdelinger?|lokasjoner?|stores?|locations?|branches|offices|filialer?)/", re.I,
+)
+_RECRUITMENT_INDEX_PATH = re.compile(r"/(?:ledige-stillinger|vacancies|jobs)/?$", re.I)
+
+
+def _branch_links(base_url: str, soup: BeautifulSoup, company_name: str | None) -> list[str]:
+    """Choose linked local company pages before broad group navigation."""
+    if not company_name:
+        return []
+
+    def tokens(text: str) -> list[str]:
+        folded = unicodedata.normalize("NFKD", text.casefold().replace("ø", "o").replace("æ", "ae"))
+        return re.findall(r"[a-z0-9]+", "".join(c for c in folded if not unicodedata.combining(c)))
+
+    def legal_name_tokens(text: str) -> list[str]:
+        result = tokens(text)
+        if result and result[-1] in {"as", "asa", "sa", "ans", "da", "enk", "nuf"}:
+            result.pop()
+        return result
+
+    name_tokens = legal_name_tokens(company_name)
+    if not name_tokens:
+        return []
+    name_keys = {"".join(name_tokens), "".join(legal_name_tokens(company_name.casefold().replace("å", "aa")))}
+    name_keys = {key for key in name_keys if len(key) >= 6}
+    endpoint = name_tokens[-1]
+    result: dict[str, int] = {}
+    base = urllib.parse.urlsplit(base_url)
+    for anchor in soup.select("a[href]"):
+        absolute = urllib.parse.urljoin(base_url, str(anchor["href"]))
+        if not absolute.startswith(("http://", "https://")):
+            continue
+        url = normalize_homepage(absolute)
+        if not url or url.rstrip("/") == base_url.rstrip("/"):
+            continue
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.username or (parsed.hostname or "").removeprefix("www.") != (base.hostname or "").removeprefix("www."):
+            continue
+        path = urllib.parse.unquote(parsed.path)
+        if is_recruitment_page_url(url) or re.search(r"\.(?:pdf|xml|zip|png|jpe?g)(?:$|/)", path, re.I):
+            continue
+        leaf = tokens(path.rstrip("/").rsplit("/", 1)[-1])
+        label = legal_name_tokens(anchor.get_text(" ", strip=True))
+        if "".join(leaf) in name_keys or "".join(label) in name_keys:
+            result[url] = 0
+        elif len(name_tokens) > 1 and len(endpoint) >= 4 and _BRANCH_PATH.search(path) and endpoint in leaf:
+            result.setdefault(url, 1)
+        elif len(name_tokens) > 1 and len(endpoint) >= 5 and leaf[-1:] == [endpoint] and label[-1:] == [endpoint]:
+            result.setdefault(url, 2)
+    return sorted(result, key=lambda url: result[url])[:3]
 
 
 _ROBOTS_CACHE: dict[str, tuple[Protego, float]] = {}
@@ -171,7 +250,11 @@ def _robots_status(url: str, timeout: float) -> str:
             return "robots_unavailable"
         raw = b""
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            return "robots_timeout"
         return "request_budget_exhausted" if str(exc.reason) == "website request budget exhausted" else "robots_unavailable"
+    except TimeoutError:
+        return "robots_timeout"
     except (OSError, ValueError):
         return "robots_unavailable"
     parser = Protego.parse(raw.decode("utf-8-sig", errors="replace"))
@@ -290,10 +373,10 @@ NORWEGIAN_MONTHS = {
 def extract_date_from_text(text: str) -> str | None:
     if not text:
         return None
-    m = re.search(r"\b(202[0-6])[-/](\d{1,2})[-/](\d{1,2})(?:\b|T)", text)
+    m = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:\b|T)", text)
     if m:
         return f"{m.group(1)}-{m.group(2).zfill(2)}-{m.group(3).zfill(2)}"
-    m = re.search(r"\b(\d{1,2})\.(\d{1,2})\.(202[0-6])\b", text)
+    m = re.search(r"\b(\d{1,2})\.(\d{1,2})\.(20\d{2})\b", text)
     if m:
         return f"{m.group(3)}-{m.group(2).zfill(2)}-{m.group(1).zfill(2)}"
     m = re.search(r"\b(\d{1,2})\.?\s+([a-zA-ZæøåÆØÅ]+)\.?\s+(20\d{2})\b", text)
@@ -309,10 +392,11 @@ def extract_date_from_text(text: str) -> str | None:
 
 def extract_job_deadline(text: str) -> str | None:
     """Read an explicitly labelled application deadline from the advert."""
-    match = re.search(r"\b(?:søknadsfrist|application deadline|søk senest)\b\s*:?\s*(.{1,40})", text, re.I)
+    match = re.search(r"\b(?:søknadsfrist(?:en)?|application (?:deadline|end date)|søk (?:senest|innen)|apply by)\b\s*:?\s*(.{1,40})|\bdeadline\s*:\s*(.{1,40})", text, re.I)
     if not match:
         return None
-    date = parse_iso_date(extract_date_from_text(match[1]))
+    # An archive path with a month has no exact deadline.
+    date = parse_iso_date(extract_date_from_text(re.sub(r"/20\d{2}/\d{2}/", " ", match[1] or match[2])))
     return date.isoformat() if date else None
 
 
@@ -408,7 +492,7 @@ def extract_wp_json_news(raw_bytes: bytes, api_url: str, base_url: str) -> list[
         if not isinstance(data, list):
             return []
         import html as py_html
-        for post in data[:10]:
+        for post in data[:20]:
             if not isinstance(post, dict):
                 continue
             title_obj = post.get("title") or {}
@@ -435,6 +519,8 @@ def extract_wp_json_news(raw_bytes: bytes, api_url: str, base_url: str) -> list[
                 "published_at": pub_date,
                 "excerpt": clean_excerpt,
                 "content_sha256": feed_sha,
+                "wordpress_post_id": post.get("id"),
+                "wordpress_publication_date": pub,
             })
     except Exception:
         pass
@@ -449,7 +535,7 @@ def extract_website_news(page_url: str, soup: BeautifulSoup, raw_html: str, page
         return []
     if any(k in lower_url for k in ["/career", "/karriere", "/jobb", "/stilling", "/vacanc", "/work-with-us", "/ledige-stillinger"]):
         return []
-    is_news_page = any(k in lower_url for k in ["aktuelt", "nyhet", "news", "press", "pressemelding", "innsikt", "blogg", "media", "artikkel", "siste-nytt"])
+    is_news_page = any(k in lower_url for k in ["aktuelt", "nyhet", "nyhend", "news", "press", "pressemelding", "innsikt", "blogg", "media", "artikkel", "articles", "siste-nytt"])
     real_page_sha = page_sha256 or hashlib.sha256(raw_html.encode("utf-8", errors="replace")).hexdigest()
 
     page_meta_date = None
@@ -520,21 +606,7 @@ def extract_website_news(page_url: str, soup: BeautifulSoup, raw_html: str, page
             break
 
     # Fallback for news hub pages (/aktuelt, /nyheter) where headings are direct h2/h3 links
-    if not items and is_news_page:
-        fallback_date = None
-        for meta_prop in ("article:published_time",):
-            m_tag = soup.find("meta", attrs={"property": meta_prop})
-            if m_tag and m_tag.get("content"):
-                fallback_date = extract_date_from_text(str(m_tag["content"]))
-                if fallback_date:
-                    break
-        if not fallback_date:
-            for meta_name in ("date", "publish-date", "pubdate", "DC.date.issued"):
-                m_tag = soup.find("meta", attrs={"name": meta_name})
-                if m_tag and m_tag.get("content"):
-                    fallback_date = extract_date_from_text(str(m_tag["content"]))
-                    if fallback_date:
-                        break
+    if len(items) < 10:
         for h in soup.find_all(["h2", "h3"]):
             title = h.get_text(" ", strip=True)
             if len(title) < 8 or len(title) > 200 or title.casefold() in seen_titles:
@@ -550,18 +622,25 @@ def extract_website_news(page_url: str, soup: BeautifulSoup, raw_html: str, page
             link = urllib.parse.urljoin(page_url, a["href"])
             if link.startswith(("tel:", "mailto:", "javascript:", "#")) or _registered_domain(link) != _registered_domain(page_url):
                 continue
+            if not is_news_page and not re.search(
+                r"/(?:aktuelt|nyheter|nyhende|news|newsroom|presse|press|artikler|articles|blogg)/[^/]+", urllib.parse.urlsplit(link).path, re.I,
+            ):
+                continue
             if any(k in link.lower() for k in ["/career", "/karriere", "/jobb", "/stilling", "/vacanc"]):
                 continue
             if link.rstrip("/") == page_url.rstrip("/") or is_hub_url(link):
                 continue
-            card_box = h.find_parent(["a", "div", "li", "article", "section"])
-            card_date = (
-                extract_date_from_text(link)
-                or (extract_date_from_text(card_box.get_text(" ", strip=True)) if card_box else None)
-                or fallback_date
-            )
-            if not card_date:
-                continue
+            card_text = title
+            card_date = None
+            for card in list(h.parents)[:4]:
+                if card.name in {"body", "main", "html"} or len(card.find_all(["h2", "h3"], limit=2)) > 1:
+                    break
+                card_text = card.get_text(" ", strip=True)
+                if len(card_text) > 650:
+                    break
+                if card_date := extract_date_from_text(card_text):
+                    break
+            card_date = card_date or extract_date_from_text(link)
             seen_titles.add(title.casefold())
             items.append({
                 "title": title,
@@ -570,10 +649,10 @@ def extract_website_news(page_url: str, soup: BeautifulSoup, raw_html: str, page
                 "article_url": link,
                 "source_url": page_url.rstrip("/"),
                 "published_at": card_date,
-                "excerpt": title,
+                "excerpt": card_text[:300],
                 "content_sha256": real_page_sha,
             })
-            if len(items) >= 6:
+            if len(items) >= 10:
                 break
 
     if not items and (is_news_page or page_meta_date) and not is_hub_url(page_url):
@@ -650,7 +729,9 @@ def extract_website_jobs(page_url: str, soup: BeautifulSoup, raw_html: str, page
             ]
         ):
             continue
-        a = container.find("a", href=True) or (h if h.name == "a" and h.get("href") else None)
+        a = (container if container.name == "a" and container.get("href") else None) or container.find("a", href=True)
+        if a is None and h.name == "a" and h.get("href"):
+            a = h
         link = urllib.parse.urljoin(page_url, a["href"]) if a else page_url
         if link.startswith(("tel:", "mailto:", "javascript:", "#")):
             continue
@@ -687,18 +768,24 @@ def extract_website_jobs(page_url: str, soup: BeautifulSoup, raw_html: str, page
     for anchor in candidate_elements:
         href = str(anchor.get("href") or anchor.get("src") or "").strip()
         resolved_href = urllib.parse.urljoin(page_url, href)
-        resolved_path = urllib.parse.urlsplit(resolved_href).path
+        parsed_link = urllib.parse.urlsplit(resolved_href)
+        resolved_path = parsed_link.path
+        nav_search_link = (
+            is_career_page and parsed_link.scheme == "https"
+            and parsed_link.netloc == "arbeidsplassen.nav.no" and resolved_path.rstrip("/") == "/stillinger"
+            and bool(urllib.parse.parse_qs(parsed_link.query).get("q"))
+        )
         same_site_job = (
             is_career_page and _registered_domain(resolved_href) == _registered_domain(page_url)
             and resolved_href.rstrip("/") != page_url.rstrip("/")
-            and bool(re.fullmatch(r"/(?:jobs/[0-9]+(?:-[^/]+)?|job/[^/]+-jid-[0-9]+|ledig-stilling(?:-[0-9]+)?|stillinger/[^/]+|jobb/[^/]+)/?", resolved_path, re.I))
+            and bool(re.search(r"/(?:jobs/[0-9]+(?:-[^/]+)?|job/[^/]+-jid-[0-9]+|career[s]?/openings/[^/]+|ledig-stilling(?:-[0-9]+)?|ledige-stillinger-[^/]+|(?:ledige-stillinger|stillinger|jobb|jobb-hos-oss|jobbe-hos-oss)/[^/]+)/?$", resolved_path, re.I))
         )
         linked_careers_host = (
             urllib.parse.urlsplit(resolved_href).scheme == "https"
-            and (urllib.parse.urlsplit(resolved_href).hostname or "").split(".")[0] in {"careers", "karriere", "jobs"}
+            and (urllib.parse.urlsplit(resolved_href).hostname or "").split(".")[0] in {"careers", "karriere", "jobs", "jobb"}
             and _registered_domain(resolved_href) == _registered_domain(page_url)
         )
-        if (same_site_job or linked_careers_host or any(ats in href.lower() for ats in ats_domains)) and not href.startswith(("tel:", "mailto:", "javascript:", "#")):
+        if (same_site_job or linked_careers_host or nav_search_link or any(ats in href.lower() for ats in ats_domains)) and not href.startswith(("tel:", "mailto:", "javascript:", "#")):
             clean_href = urllib.parse.urljoin(page_url, href)
             parsed_ats = urllib.parse.urlparse(clean_href)
             a_text = anchor.get_text(" ", strip=True) or anchor.get("title") or ""
@@ -828,15 +915,51 @@ def _article_publication_date(soup: BeautifulSoup, page_url: str, structured_art
         date = parse_iso_date(value) or parse_iso_date(extract_date_from_text(value))
         if date:
             return date.isoformat()
-    article = soup.find("article") or soup.find("main")
-    if article:
-        # A labelled publication date near the article heading is evidence;
-        # a general date elsewhere can be an event, update or footer date.
-        text = article.get_text(" ", strip=True)[:420]
-        labelled = re.search(r"\b(?:publisert|published)\b\s*:?\s*(.{1,40})", text, re.I)
-        if labelled:
-            return extract_date_from_text(labelled[1])
+    if is_hub_url(page_url):
+        return None
+    heading = soup.select_one("article h1, main h1") or soup.find("h1")
+    if heading and not heading.find_parent(["footer", "nav", "aside"]):
+        # Publication dates are often a sibling above the headline. Limit
+        # this to the headline's own header and explicitly marked date nodes.
+        header = heading.parent
+        for node in header.select(
+            "time[pubdate], time.published, time.entry-date, .published-date, "
+            ".publication-date, .article-date, .news-article-date, .post-date"
+        ):
+            if node.find_parent(["footer", "nav", "aside"]) or node.find_parent(["h2", "h3"]):
+                continue
+            if set(node.get("class") or []) & {"updated", "modified", "date-modified"}:
+                continue
+            value = str(node.get("datetime") or node.get_text(" ", strip=True))
+            if len(value) <= 48 and "/" not in value:
+                date = parse_iso_date(value) or parse_iso_date(extract_date_from_text(value))
+                if date:
+                    return date.isoformat()
+        for element in heading.find_all_next(["h1", "h2", "p", "span", "time", "small", "div"], limit=24):
+            if element.name in {"h1", "h2"} or element.find_parent(["footer", "nav", "aside"]):
+                break
+            text = element.get_text(" ", strip=True)
+            label = re.fullmatch(r"(?:publisert|published)(?:\s+(?:den|on))?\s*:?\s*(.{1,60})", text, re.I)
+            if label and (date := parse_iso_date(extract_date_from_text(label[1]))):
+                return date.isoformat()
     return None
+
+
+def _wordpress_date_evidence(article: dict, post: dict, listing: dict) -> dict | None:
+    endpoint = urllib.parse.urlsplit(str(article.get("wordpress_post_url") or ""))
+    feed = urllib.parse.urlsplit(str(listing.get("url") or ""))
+    post_id = post.get("wordpress_post_id")
+    published = parse_iso_date(post.get("published_at"))
+    if (not isinstance(post_id, int) or post_id < 1 or not published or endpoint.scheme != "https"
+            or endpoint.netloc != feed.netloc
+            or not feed.path.rstrip("/").endswith("/wp-json/wp/v2/posts")
+            or endpoint.path.rstrip("/") != feed.path.rstrip("/") + f"/{post_id}"
+            or not listing.get("retrieved_at") or not listing.get("content_sha256")
+            or str(post.get("url") or "").rstrip("/") != str(article.get("url") or "").rstrip("/")):
+        return None
+    return {"source_url": listing["url"], "content_sha256": listing["content_sha256"],
+            "retrieved_at": listing["retrieved_at"], "source_record_key": str(post_id),
+            "literal_excerpt": str(post["wordpress_publication_date"]), "published_at": published.isoformat()}
 
 
 def _discover_sitemap_urls(base_url: str, timeout: float = 3.0) -> tuple[list[str], list[str]]:
@@ -926,7 +1049,7 @@ def _linked_newsrooms(base_url: str, soup: BeautifulSoup) -> list[str]:
         except ValueError:
             continue
         if (url.scheme == "https" and _registered_domain(url.geturl()) == domain
-                and re.search(r"/(?:newsroom|news-center|news|nyheter|aktuelt|media|presse|press)/?$", url.path, re.I)):
+                and re.search(r"/(?:newsroom|news-center|news|nyheter|nyhende|aktuelt|media|presse|press|blog|blogg)/?$", url.path, re.I)):
             urls[url._replace(query="", fragment="").geturl()] = None
     return list(urls)[:8]
 
@@ -953,25 +1076,142 @@ def _news_translation_metadata(soup: BeautifulSoup, url: str) -> dict[str, str]:
 
 
 def _wordpress_posts_url(base_url: str, soup: BeautifulSoup) -> str:
+    query = "per_page=20&_fields=id,link,date,date_gmt,title,excerpt"
     link = soup.find("link", rel=lambda rel: rel and "https://api.w.org/" in str(rel))
     if link and link.get("href"):
-        candidate = urllib.parse.urljoin(base_url, urllib.parse.urljoin(link["href"], "wp/v2/posts?per_page=5"))
+        candidate = urllib.parse.urljoin(base_url, urllib.parse.urljoin(link["href"], f"wp/v2/posts?{query}"))
     elif "wp-content" in str(soup) or "wp-includes" in str(soup):
-        candidate = urllib.parse.urljoin(base_url, "/wp-json/wp/v2/posts?per_page=5")
+        candidate = urllib.parse.urljoin(base_url, f"/wp-json/wp/v2/posts?{query}")
     else:
         return ""
     return candidate if candidate.startswith("https://") and _registered_domain(candidate) == _registered_domain(base_url) else ""
 
 
-def _priority_links(base_url: str, soup: BeautifulSoup, limit: int = 5, check_sitemap: bool = False) -> list[str]:
+def _recruitment_index_links(base_url: str, soup: BeautifulSoup) -> list[str]:
+    return list(dict.fromkeys(
+        normalized for anchor in soup.select("a[href]")
+        if (normalized := normalize_homepage(urllib.parse.urljoin(base_url, str(anchor["href"]))))
+        and _registered_domain(normalized) == _registered_domain(base_url)
+        and _RECRUITMENT_INDEX_PATH.search(urllib.parse.urlsplit(normalized).path)
+    ))[:4]
+
+
+def _recruitment_table_rows(url: str, soup: BeautifulSoup) -> list[dict[str, str]]:
+    if not is_recruitment_page_url(url):
+        return []
+    rows = []
+    for row in soup.select("table tr")[:100]:
+        cells = row.find_all("td", recursive=False)
+        if len(cells) != 3:
+            continue
+        employer = " ".join(cells[0].get_text(" ", strip=True).split())
+        title = " ".join(cells[1].get_text(" ", strip=True).split())
+        action = cells[2].find("a", href=True)
+        if not action or not (3 <= len(employer) <= 100 and 3 <= len(title) <= 130):
+            continue
+        if re.search(r"\b(?:søk|apply)\b", action.get_text(" ", strip=True), re.I):
+            rows.append({"employer": employer, "title": title, "excerpt": row.get_text(" ", strip=True)[:300]})
+    return rows
+
+
+_RECRUITMENT_ACTION = re.compile(
+    r"\b(?:søk(?:e)? (?:her|nå|på stillingen)|ønsker å søke|send [^.]{0,35}(?:søknad|cv)|"
+    r"søknad(?:sfrist|sskjema)|apply (?:here|now)|submit (?:your|an) application)\b", re.I,
+)
+_RECRUITMENT_CLOSED = re.compile(
+    r"\b(?:søknadsfristen (?:er )?utløpt|stillingen (?:er besatt|er trukket)|"
+    r"ingen ledige stillinger|no (?:open|current) (?:jobs|positions)|"
+    r"no longer accepting|position has (?:closed|been filled)|"
+    r"åpen søknad|uoppfordret søknad|spontaneous application)\b", re.I,
+)
+_ROLE_WORD = re.compile(
+    r"\b[\w-]*(?:arbeider|assistent|designer|driver|ingeniør|konsulent|leder|"
+    r"montør|operatør|rådgiver|selger|sjåfør|tekniker|utvikler|veileder)(?:e|er)?\b", re.I,
+)
+_OPENINGS_HEADING = re.compile(r"(?:ledige stillinger|open positions|current vacancies)[ .!?]*", re.I)
+_JOB_DETAIL_HEADING = re.compile(
+    r"(?:kvalifikasjoner|arbeidsoppgaver|egenskaper|vi tilbyr|qualifications|responsibilities)[ .!:]*", re.I,
+)
+
+
+def _inline_recruitment_roles(url: str, soup: BeautifulSoup) -> list[dict[str, str]]:
+    """Extract role-specific text from an employer's recruitment page."""
+    if not is_recruitment_page_url(url):
+        return []
+    main = soup.select_one("main, [role=main], article") or soup.body or soup
+    blocks = [
+        (node.name, " ".join(node.stripped_strings))
+        for node in main.select("h1,h2,h3,h4,h5,p,li,a")[:200]
+        if not node.find_parent(["nav", "footer", "aside", "form"])
+    ]
+    roles: dict[str, dict[str, str]] = {}
+    openings_heading = None
+    handled_through = 0
+    for index, (tag, text) in enumerate(blocks):
+        if len(roles) >= 8:
+            break
+        if tag.startswith("h") and _OPENINGS_HEADING.fullmatch(text):
+            openings_heading = index
+        if index < handled_through or not text or _RECRUITMENT_CLOSED.search(text):
+            continue
+        in_openings = openings_heading is not None and index - openings_heading <= 12
+        if tag.startswith("h"):
+            title = text.rstrip(" .")
+            if not _ROLE_WORD.search(title):
+                continue
+            section = [text]
+            end = index + 1
+            for child_tag, child_text in blocks[index + 1:index + 17]:
+                if child_tag.startswith("h") and child_tag <= tag and not _JOB_DETAIL_HEADING.fullmatch(child_text):
+                    break
+                if child_text and child_text not in section:
+                    section.append(child_text)
+                end += 1
+            role_text = " ".join(section)
+            action = _RECRUITMENT_ACTION.search(role_text)
+            if not action and not (in_openings and any(_ROLE_WORD.search(part) for part in section[1:])):
+                continue
+        elif tag == "p":
+            mention = re.search(r"\b(?:vi søker|vi er på jakt etter)\s+(?:en |ei |et |flere )?([^.!?,:]{5,95})", text, re.I)
+            if not mention:
+                continue
+            title = re.split(r"\s+(?:til|for|ved|hos|som)\s+", mention[1], maxsplit=1, flags=re.I)[0].strip()
+            end = index + 1
+            role_text = text
+            action = _RECRUITMENT_ACTION.search(role_text)
+            if not (in_openings or action):
+                continue
+        else:
+            continue
+        if (len(title) > 130 or is_generic_job_title(title) or not _ROLE_WORD.search(title)
+                or _RECRUITMENT_CLOSED.search(role_text)):
+            continue
+        closing = parse_iso_date(extract_job_deadline(role_text))
+        if closing and closing < datetime.now(timezone.utc).date():
+            continue
+        excerpt = role_text[:900]
+        if action and action.end() > len(excerpt):
+            excerpt = "\n".join((excerpt[:650], role_text[max(650, action.start() - 55):action.end() + 110]))
+        role = {"title": title, "excerpt": excerpt}
+        if closing and action and extract_job_deadline(excerpt) == closing.isoformat():
+            role["application_due"] = closing.isoformat()
+        roles.setdefault(title.casefold(), role)
+        handled_through = end
+    return list(roles.values())
+
+
+def _priority_links(base_url: str, soup: BeautifulSoup, limit: int = 5, check_sitemap: bool = False,
+                    company_name: str | None = None) -> list[str]:
     base_reg_domain = _registered_domain(base_url)
     career_terms = ("ledig-stilling", "ledige-stillinger", "karriere", "jobb", "careers", "vacancies", "stillinger", "work-with-us", "bli-med-pa-laget", "open-positions", "rekruttering", "jobbe-hos-oss")
-    news_terms = ("aktuelt", "nyheter", "siste-nytt", "news", "pressemelding", "pressemeldinger", "innsikt-og-nyheter", "artikler", "blogg", "press", "presse", "media", "publikasjoner")
+    news_terms = ("aktuelt", "nyheter", "nyhende", "siste-nytt", "news", "pressemelding", "pressemeldinger", "innsikt-og-nyheter", "artikler", "articles", "blogg", "press", "presse", "media", "publikasjoner")
     about_terms = ("kontakt", "contact", "om-oss", "om_oss", "om oss", "omoss", "about", "personvern", "privacy", "legal", "vilkar", "vilkår", "terms", "ledelse", "management", "team", "people", "locations", "lokasjoner", "avdelinger", "butikker")
 
     career_cands: dict[str, int] = {}
     news_cands: dict[str, int] = {}
     other_cands: dict[str, int] = {}
+    name_words = set(re.findall(r"[^\W_]+", (company_name or "").casefold()))
+    named_overview_urls: set[str] = set()
 
     for link_tag in soup.find_all("link", rel=lambda r: r and "alternate" in r):
         t = (link_tag.get("type") or "").lower()
@@ -991,30 +1231,46 @@ def _priority_links(base_url: str, soup: BeautifulSoup, limit: int = 5, check_si
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in {"http", "https"} or _registered_domain(url) != base_reg_domain:
             continue
-        clean = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, parsed.path or "/", "", "", ""))
+        clean = normalize_homepage(url)
+        if not clean:
+            continue
         if clean.rstrip("/") == base_url.rstrip("/"):
             continue
 
-        path_lower = parsed.path.casefold()
+        path_lower = urllib.parse.unquote(parsed.path).casefold()
         lang_penalty = 50 if any(path_lower.startswith(f"/{lg}/") for lg in ("de", "fr", "es", "it", "pl", "nl", "ru", "zh", "ja")) else 0
-        haystack = (path_lower + " " + anchor.get_text(" ", strip=True)).casefold()
+        label = anchor.get_text(" ", strip=True)
+        haystack = (path_lower + " " + label).casefold()
+        named_overview = re.fullmatch(r"/om-([\w-]+)/?", path_lower)
+        if named_overview and len(named_overview[1]) >= 3 and named_overview[1] in name_words:
+            named_overview_urls.add(clean)
+            other_cands[clean] = min(1 + lang_penalty, other_cands.get(clean, 1 + lang_penalty))
+            continue
+        if _STORE_TERMS_PATH.search(path_lower) or _STORE_TERMS_LABEL.search(label):
+            score = -10 + lang_penalty
+            other_cands[clean] = min(score, other_cands.get(clean, score))
+            continue
 
         c_rank = next((i for i, t in enumerate(career_terms) if t in haystack), None)
         if c_rank is not None and not any(bad in haystack for bad in ("pa-jobb", "paa-jobb", "på-jobb", "på jobb", "faa-jobben-gjort", "få jobben gjort")):
-            score = c_rank + lang_penalty
+            explicit_index = bool(_RECRUITMENT_INDEX_PATH.search(path_lower))
+            score = (-3 if explicit_index else c_rank) + lang_penalty
             career_cands[clean] = min(score, career_cands.get(clean, score))
             continue
 
-        newsroom_hub = re.search(r"(?:^|/)(?:presse|press|pressemeldinger|nyheter|aktuelt|news|newsroom|news-center|nytt|innblikk)/?$", path_lower)
+        newsroom_hub = re.search(r"(?:^|/)(?:presse|press|pressemeldinger|nyheter|nyhende|aktuelt|news|newsroom|news-center|nytt|innblikk|articles|blog|blogg)/?$", path_lower)
         n_rank = next((i for i, t in enumerate(news_terms) if t in haystack), None)
         if newsroom_hub or n_rank is not None:
             # A company press/news index is more useful than a product page
             # whose URL merely contains the word "news".
             score = (-3 if newsroom_hub else n_rank) + lang_penalty
+            if newsroom_hub and not path_lower.endswith(("/media", "/media/")):
+                # Category and pagination filters are weaker starting points.
+                clean = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
             news_cands[clean] = min(score, news_cands.get(clean, score))
             continue
 
-        legal_path = re.search(r"(?:^|/)(?:legal-notice|terms|vendor-terms|salgsbetingelser|salgsvilkar|kjopsvilkar|personvern(?:-[\w-]+)?|privacy(?:-[\w-]+)?)(?:/|\.|$)", path_lower)
+        legal_path = re.search(r"(?:^|/)(?:personvern(?:[\w-]+)?|privacy(?:-[\w-]+)?)(?:/|\.|$)", path_lower)
         o_rank = -1 if legal_path else next((i for i, t in enumerate(about_terms) if t in haystack), None)
         if o_rank is not None:
             score = o_rank + lang_penalty
@@ -1038,7 +1294,7 @@ def _priority_links(base_url: str, soup: BeautifulSoup, limit: int = 5, check_si
     if contact and contact not in sorted_others[:2]:
         sorted_others.remove(contact)
         sorted_others.insert(1, contact)
-    company_overview = next((u for u in sorted_others if re.search(
+    company_overview = next((u for u in sorted_others if u in named_overview_urls or re.search(
         r"/(?:about(?:-us)?|om-oss|konsern|group)(?:/)?$", urllib.parse.urlsplit(u).path, re.I)), None)
     identity_pages = sorted_others[:2]
     if company_overview and company_overview not in identity_pages:
@@ -1046,6 +1302,7 @@ def _priority_links(base_url: str, soup: BeautifulSoup, limit: int = 5, check_si
 
     selected: list[str] = []
     for bucket in (
+        _branch_links(base_url, soup, company_name)[:1],
         identity_pages,
         sorted_careers[:1],
         sorted_news[:1],
@@ -1060,7 +1317,8 @@ def _priority_links(base_url: str, soup: BeautifulSoup, limit: int = 5, check_si
     return selected[:limit]
 
 
-def _fetch_secondary_page(url: str, *, homepage_domain: str, timeout: float, max_bytes: int) -> tuple[dict[str, Any] | None, list[dict[str, str]], int, int, int, str | None]:
+def _fetch_secondary_page(url: str, *, homepage_domain: str, timeout: float, max_bytes: int,
+                          identity_name: str | None = None) -> tuple[dict[str, Any] | None, list[dict[str, str]], int, int, int, str | None]:
     parsed_url = urllib.parse.urlsplit(url)
     url = urllib.parse.urlunsplit((
         parsed_url.scheme, parsed_url.netloc,
@@ -1075,6 +1333,7 @@ def _fetch_secondary_page(url: str, *, homepage_domain: str, timeout: float, max
     try:
         with _safe_urlopen(request, timeout=timeout) as response:
             raw = response.read(max_bytes + 1)
+            retrieved_at = utc_now()
             elapsed = int((time.monotonic() - started) * 1000)
             final_url = response.geturl()
             ctype = response.headers.get("content-type", "").lower()
@@ -1089,6 +1348,7 @@ def _fetch_secondary_page(url: str, *, homepage_domain: str, timeout: float, max
             feed_news = extract_feed_news(raw, final_url, final_url)
             page = {
                 "url": final_url,
+                "retrieved_at": retrieved_at,
                 "title": "RSS News Feed",
                 "main_text_excerpt": "",
                 "content_sha256": page_sha,
@@ -1100,6 +1360,7 @@ def _fetch_secondary_page(url: str, *, homepage_domain: str, timeout: float, max
             wp_news = extract_wp_json_news(raw, final_url, final_url)
             page = {
                 "url": final_url,
+                "retrieved_at": retrieved_at,
                 "title": "Corporate CMS News Feed",
                 "main_text_excerpt": "",
                 "content_sha256": page_sha,
@@ -1143,9 +1404,14 @@ def _fetch_secondary_page(url: str, *, homepage_domain: str, timeout: float, max
         page = {
             **_news_translation_metadata(page_soup, final_url),
             "url": final_url,
+            "retrieved_at": retrieved_at,
             "title": page_soup.title.get_text(" ", strip=True)[:500] if page_soup.title else "",
             "press_release_links": _press_release_links(page_soup),
             "norwegian_presence_links": _norwegian_presence_links(final_url, page_soup),
+            "branch_candidate_links": _branch_links(final_url, page_soup, identity_name),
+            "recruitment_index_links": _recruitment_index_links(final_url, page_soup),
+            "recruitment_listing_rows": _recruitment_table_rows(final_url, page_soup),
+            "inline_recruitment_roles": _inline_recruitment_roles(final_url, page_soup),
             "newsroom_links": _linked_newsrooms(final_url, page_soup),
             "heading": (heading.get_text(" ", strip=True)[:250]
                         if (heading := page_soup.select_one("main h1, article h1, h1")) else ""),
@@ -1160,6 +1426,9 @@ def _fetch_secondary_page(url: str, *, homepage_domain: str, timeout: float, max
             "visible_text_excerpt": page_soup.get_text(" ", strip=True)[:12000],
             "content_sha256": page_sha,
             "article_publication_date": _article_publication_date(page_soup, final_url, sec_ld_news),
+            "wordpress_post_url": urllib.parse.urljoin(final_url, str(post_link["href"])) if (
+                post_link := page_soup.select_one('link[rel="alternate"][type="application/json"][href]')
+            ) else None,
             "news_items": sec_ld_news + extract_website_news(final_url, page_soup, page_html, page_sha256=page_sha),
             "job_postings": sec_ld_jobs + extract_website_jobs(final_url, page_soup, page_html, page_sha256=page_sha),
         }
@@ -1193,6 +1462,40 @@ def _jsonld_organisations(metadata: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _extraction_state(text: str, soup: BeautifulSoup) -> str:
     return "js_fallback_candidate" if len(text.strip()) < 100 and len(soup.select("script[src]")) >= 2 else "static_complete"
+
+def _client_company_description(url: str, soup: BeautifulSoup, name: str, timeout: float) -> tuple[dict[str, Any] | None, int]:
+    """Read an explicitly identified company description from a linked site module."""
+    if len(name.strip()) < 6 or name.casefold() not in str(soup.title or "").casefold():
+        return None, 0
+    script = soup.select_one('script[type="module"][src]')
+    if not script:
+        return None, 0
+    asset = urllib.parse.urlsplit(urllib.parse.urljoin(url, str(script["src"])))
+    origin = urllib.parse.urlsplit(url)
+    if asset.scheme != "https" or asset.netloc != origin.netloc or asset.query or not asset.path.endswith(".js"):
+        return None, 0
+    try:
+        if not _robots_allowed(asset.geturl(), timeout):
+            return None, 0
+        request = urllib.request.Request(asset.geturl(), headers={"User-Agent": USER_AGENT})
+        with _safe_urlopen(request, timeout=min(timeout, 6.0)) as response:
+            if response.geturl() != asset.geturl() or "javascript" not in response.headers.get("Content-Type", "").lower():
+                return None, 0
+            raw = response.read(1_000_001)
+    except (OSError, ValueError):
+        return None, 0
+    if len(raw) > 1_000_000:
+        return None, len(raw)
+    source = raw.decode("utf-8", errors="replace")
+    for match in re.finditer(r'\bchildren:\s*"([^"\\]{20,800})"', source):
+        if not re.match(rf"{re.escape(name)}\s+\w+", match[1], re.I):
+            continue
+        leader = re.search(r'\bchildren:\s*"((?:Ledet av|Led by) [^"\\]{12,350})"', source[match.end():match.end() + 360], re.I)
+        if leader:
+            return {"url": asset.geturl(), "content_sha256": hashlib.sha256(raw).hexdigest(),
+                    "retrieved_at": utc_now(), "site_company_description": match[1] + " " + leader[1]}, len(raw)
+    return None, len(raw)
+
 
 def extract_tls_san(hostname: str | None, timeout: float = 3.0) -> list[str]:
     """Extract DNS Subject Alternative Names from the TLS certificate."""
@@ -1333,11 +1636,16 @@ def extract_local_business_schema(structured: dict[str, Any]) -> dict[str, Any]:
 
 
 
-def fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4_000_000, budget: Any = None) -> tuple[dict[str, Any], dict[str, Any]]:
+def fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4_000_000,
+                  budget: Any = None, proof_url: str | None = None,
+                  identity_name: str | None = None, registered_homepage: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     context = {"budget": budget, "requests": 0} if budget is not None else None
     token = _REQUEST_CONTEXT.set(context)
     try:
-        record, metrics = _fetch_website(url, timeout=timeout, max_bytes=max_bytes)
+        record, metrics = _fetch_website(
+            url, timeout=timeout, max_bytes=max_bytes, proof_url=proof_url, identity_name=identity_name,
+            registered_homepage=registered_homepage,
+        )
         if context is not None:
             metrics["requests"] = context["requests"]
         return record, metrics
@@ -1360,7 +1668,9 @@ def fetch_source_page(url: str, *, budget: Any) -> tuple[dict[str, Any] | None, 
         _REQUEST_CONTEXT.reset(token)
 
 
-def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4_000_000) -> tuple[dict[str, Any], dict[str, Any]]:
+def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4_000_000,
+                   proof_url: str | None = None, identity_name: str | None = None,
+                   registered_homepage: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     supplied_url = str(url or "").strip()
     supplied_scheme = bool(re.match(r"^https?://", supplied_url, re.I))
     normalized = normalize_homepage(url)
@@ -1437,6 +1747,7 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
         pages = [{
             "url": final_url,
             "title": title[:500],
+            "heading": soup.h1.get_text(" ", strip=True)[:300] if soup.h1 else "",
             "visible_text_excerpt": value["visible_text_excerpt"],
             "press_release_links": _press_release_links(soup),
             "norwegian_presence_links": _norwegian_presence_links(final_url, soup),
@@ -1457,15 +1768,36 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
         bytes_received = len(raw)
         page_latencies = [elapsed]
         homepage_domain = value["registered_domain"]
+        if identity_name and _extraction_state(text, soup) == "js_fallback_candidate":
+            description_page, asset_bytes = _client_company_description(final_url, soup, identity_name, timeout)
+            bytes_received += asset_bytes
+            if description_page:
+                pages.append(description_page)
         # A homepage careers link can be a portal rather than an individual job.
         subpage_limit = 5
-        pending_pages = _priority_links(final_url, soup, limit=subpage_limit, check_sitemap=True)
-        if "cdn.shopify.com" in html or "Shopify.theme" in html:
+        pending_pages = _priority_links(final_url, soup, limit=subpage_limit, check_sitemap=True, company_name=identity_name)
+        if registered_homepage and not proof_url and parsed_final.path.rstrip("/") == "":
+            label = _TLD_EXTRACTOR(homepage_domain).domain
+            words = re.findall(r"[^\W_]+", (identity_name or "").casefold())
+            if len(label) >= 3 and len(words) >= 3 and words[0] == label:
+                overview = urllib.parse.urljoin(final_url, f"/om-{label}")
+                if overview.rstrip("/") not in {link.rstrip("/") for link in pending_pages}:
+                    pending_pages.insert(1, overview)
+                    pending_pages = pending_pages[:subpage_limit]
+        if proof_url:
+            hint = urllib.parse.urlsplit(proof_url)
+            if (hint.scheme == "https" and (hint.hostname or "").removeprefix("www.")
+                    == (parsed_final.hostname or "").removeprefix("www.") and not hint.username and not hint.password
+                    and proof_url.rstrip("/") != final_url.rstrip("/")):
+                pending_pages = [proof_url, *(link for link in pending_pages if link != proof_url)][:subpage_limit]
+        if ("cdn.shopify.com" in html or "Shopify.theme" in html) and not any(
+            _STORE_TERMS_PATH.search(urllib.parse.unquote(urllib.parse.urlsplit(link).path)) for link in pending_pages
+        ):
             legal_notice = urllib.parse.urljoin(final_url, "/policies/legal-notice")
             if legal_notice not in pending_pages:
                 pending_pages.insert(0, legal_notice)
                 pending_pages = pending_pages[:subpage_limit]
-        if not all_job_postings and not any(
+        if not all_job_postings and not all_news_items and not _linked_newsrooms(final_url, soup) and not any(
             re.search(r"/(?:careers?|karriere|jobs|jobb)(?:/|$)", urllib.parse.urlsplit(link).path, re.I)
             for link in pending_pages
         ):
@@ -1473,12 +1805,17 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
             if careers.rstrip("/") != final_url.rstrip("/") and careers not in pending_pages:
                 pending_pages.append(careers)
         seen_pages = {final_url.rstrip("/"), *(url.rstrip("/") for url in pending_pages)}
-        for page_url in pending_pages:
+        branch_followup_added = False
+        pages_checked = 0
+        while pending_pages and pages_checked < subpage_limit + 1:
+            page_url = pending_pages.pop(0)
+            pages_checked += 1
             page, page_social, page_requests, page_bytes, page_elapsed, page_error = _fetch_secondary_page(
                 page_url,
                 homepage_domain=homepage_domain,
                 timeout=timeout,
                 max_bytes=min(max_bytes, 1_000_000),
+                **({"identity_name": identity_name} if identity_name else {}),
             )
             requests += page_requests
             bytes_received += page_bytes
@@ -1486,11 +1823,37 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
                 page_latencies.append(page_elapsed)
             if page:
                 pages.append(page)
+                if not branch_followup_added:
+                    branch = next((link for link in page.get("branch_candidate_links") or []
+                                   if link.rstrip("/") not in seen_pages), None)
+                    if branch:
+                        pending_pages.insert(0, branch)
+                        seen_pages.add(branch.rstrip("/"))
+                        branch_followup_added = True
                 social.extend(page_social)
                 all_news_items.extend(page.get("news_items") or [])
                 all_job_postings.extend(page.get("job_postings") or [])
             elif page_error:
                 crawl_errors.append({"url": page_url, "error": page_error})
+        if _branch_links(final_url, soup, identity_name) and not any(
+            _RECRUITMENT_INDEX_PATH.search(urllib.parse.urlsplit(page["url"]).path) for page in pages
+        ):
+            listing = next((link for page in pages for link in page.get("recruitment_index_links") or []
+                            if link.rstrip("/") not in seen_pages), None)
+            listing = listing or urllib.parse.urljoin(final_url, "/ledige-stillinger/")
+            if listing.rstrip("/") not in seen_pages:
+                seen_pages.add(listing.rstrip("/"))
+                page, _, count, size, latency, error = _fetch_secondary_page(
+                    listing, homepage_domain=homepage_domain, timeout=timeout, max_bytes=min(max_bytes, 1_000_000),
+                )
+                requests += count
+                bytes_received += size
+                if latency:
+                    page_latencies.append(latency)
+                if page:
+                    pages.append(page)
+                elif error:
+                    crawl_errors.append({"url": listing, "error": error})
         # A career hub is only a lead. Fetch at most two individual adverts
         # before spending remaining requests on feeds and news articles.
         checked_job_ads = 0
@@ -1536,6 +1899,7 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
                 "title": ad_page.get("heading") or listing_title, "url": ad_page["url"], "source_url": ad_page["url"],
                 "content_sha256": ad_page["content_sha256"], "kind": "company_site_ad",
                 "published_at": structured_ad.get("published_at"),
+                "employer_org": structured_ad.get("employer_org"), "employer_name": structured_ad.get("hiring_org"),
                 "valid_through": min(closing_dates, default=None), "application_due": application_due,
                 "ad_text_excerpt": ad_text,
                 "career_source_url": career_url,
@@ -1546,7 +1910,8 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
         all_job_postings.extend(verified_job_adverts)
         value["verified_job_adverts"] = verified_job_adverts
 
-        if not any(item.get("published_at") and str(item.get("url") or "").startswith("https://")
+        if not any(item.get("verification") == "feed_listing" for item in all_news_items) and not any(
+                   item.get("published_at") and str(item.get("url") or "").startswith("https://")
                    and not is_website_policy_page(str(item["url"]), str(item.get("title") or ""))
                    and not is_recruitment_page_url(str(item["url"]))
                    and (item.get("verification") == "inline_newsroom" or not is_hub_url(str(item["url"])))
@@ -1573,11 +1938,23 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
         # Listings and feeds propose articles; only the article page supplies
         # publication evidence. Reuse pages already fetched for site discovery.
         checked_articles = 0
+        news_trace = []
         article_pages = {str(page.get("url") or "").rstrip("/"): page for page in pages}
+        wp_posts = {str(post["url"]).rstrip("/"): (post, page)
+                    for page in pages for post in page.get("news_items") or []
+                    if post.get("wordpress_post_id") and post.get("url")}
         checked_article_urls: set[str] = set()
-        for item in sorted(all_news_items, key=lambda value: (
-            str(value.get("url") or "").rstrip("/") in article_pages, str(value.get("published_at") or "")
-        ), reverse=True):
+        def news_priority(item: dict[str, Any]) -> tuple[bool, bool, date]:
+            title = str(item.get("title") or "")
+            company_in_title = bool(identity_name and first_party_news_about_company(identity_name, title, title, site_url=final_url))
+            operational_update = bool(re.match(
+                r"(?:(?:vi har|we have)\s+(?:utvida|utvidet|opna|åpna|åpnet|etablert|expanded|opened)"
+                r"|vi lanserer|we(?: are|'re) launching|what shipped|announcing|introducing)\b", title, re.I,
+            ))
+            date_hint = parse_iso_date(item.get("published_at")) or date.min
+            return str(item.get("url") or "").rstrip("/") in article_pages, company_in_title or operational_update, date_hint
+
+        for item in sorted(all_news_items, key=news_priority, reverse=True):
             if item.get("verification") not in {"feed_listing", "site_listing"}:
                 continue
             article_url = str(item.get("url") or "")
@@ -1586,6 +1963,7 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
                     or is_website_policy_page(article_url, str(item.get("title") or ""))
                     or is_recruitment_page_url(article_url)
                     or is_hub_url(article_url)):
+                news_trace.append({"url": article_url, "stage": "article_selection", "reason": "ineligible_article_url"})
                 continue
             article_key = article_url.rstrip("/")
             if article_key in checked_article_urls:
@@ -1594,6 +1972,7 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
             article = article_pages.get(article_key)
             if article is None:
                 if checked_articles >= 3:
+                    news_trace.append({"url": article_url, "stage": "article_selection", "reason": "article_limit"})
                     continue
                 checked_articles += 1
                 article, _, count, size, latency, error = _fetch_secondary_page(
@@ -1611,22 +1990,41 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
                     crawl_errors.append({"url": article_url, "error": error})
             article_title = str(article.get("title") or "") if article else ""
             article_heading = str(article.get("heading") or "") if article else ""
+            article_text = re.split(r"\bThe body content of your post goes here\.",
+                                    str((article or {}).get("main_text_excerpt") or ""), maxsplit=1, flags=re.I)[0].strip()
             listing_title = str(item.get("title") or "")
-            if (article and article.get("article_publication_date")
+            published = (article or {}).get("article_publication_date")
+            date_evidence = None
+            if article and not published and article_key in wp_posts:
+                date_evidence = _wordpress_date_evidence(article, *wp_posts[article_key])
+                if date_evidence:
+                    published = date_evidence["published_at"]
+            if (article and published
                     and not is_website_policy_page(article["url"], article_title)
                     and not is_recruitment_page_url(article["url"])
-                    and len(str(article.get("main_text_excerpt") or "")) >= 80
+                    and len(article_text) >= 80
                     and listing_title and any(listing_title.casefold() in title.casefold() for title in
                                               (article_title, article_heading))):
                 item["verification"] = "article_fetched"
-                item["article_text_excerpt"] = article["main_text_excerpt"]
+                item["article_text_excerpt"] = article_text
                 item["url"] = article["url"]
                 item["source_url"] = article["url"]
                 item["content_sha256"] = article["content_sha256"]
-                item["published_at"] = article["article_publication_date"]
+                item["published_at"] = published
+                if date_evidence:
+                    item["publication_date_evidence"] = date_evidence
+                item["retrieved_at"] = article.get("retrieved_at")
                 if article.get("story_key"):
                     item["story_key"] = article["story_key"]
                     item["article_language"] = article.get("article_language")
+            else:
+                reason = "article_unavailable" if not article else (
+                    "publication_date_missing" if not published else "article_content_mismatch"
+                )
+                detail = next((entry["error"] for entry in reversed(crawl_errors) if entry["url"] == article_url), "")
+                news_trace.append({"url": article_url, "stage": "article_fetch", "reason": reason,
+                                   **({"detail": detail} if not article and detail else {})})
+        value["news_discovery_diagnostics"] = news_trace[:100]
         value["pages"] = pages
         value["social_links"] = list({(item["platform"], item["url"]): item for item in social}.values())
 
@@ -1669,7 +2067,10 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
     except urllib.error.URLError as exc:
         if not isinstance(exc.reason, ssl.SSLError) and not supplied_scheme and normalized.startswith("https://"):
             first_elapsed = int((time.monotonic() - started) * 1000)
-            record, metrics = fetch_website("http://" + supplied_url, timeout=timeout, max_bytes=max_bytes)
+            record, metrics = _fetch_website(
+                "http://" + supplied_url, timeout=timeout, max_bytes=max_bytes,
+                proof_url=proof_url, identity_name=identity_name,
+            )
             metrics["requests"] += 2
             metrics["latencies_ms"].insert(0, first_elapsed)
             return record, metrics

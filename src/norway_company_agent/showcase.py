@@ -51,7 +51,7 @@ def compact_company_profile(row: dict, external_observations: Optional[List[dict
     website = evidence.get("website", {})
     website_value = dict(website.get("value") or {})
     verified_url = published_website_url(website, row.get("website"))
-    if website.get("status") == "available" and not website_value.get("title"):
+    if verified_url and not website_value.get("title"):
         website_value["title"] = "Company site fetched"
 
     identity_assessment = website_value.get("identity_assessment") or {}
@@ -198,7 +198,7 @@ def compact_company_profile(row: dict, external_observations: Optional[List[dict
             title = metrics.get("title") or item.get("title") or ""
             app_num = metrics.get("application_number") or ""
             ip_type = metrics.get("ip_type") or "trademark"
-            status = metrics.get("status") or "Registrert"
+            status = metrics.get("status") or "Status not reported"
             key = (ip_type, app_num, str(title).lower())
             if key in seen_patents:
                 continue
@@ -218,7 +218,7 @@ def compact_company_profile(row: dict, external_observations: Optional[List[dict
         title = pat.get("title") or ""
         app_num = pat.get("application_number") or ""
         ip_type = pat.get("ip_type") or pat.get("type") or "trademark"
-        status = pat.get("status") or "Registrert"
+        status = pat.get("status") or "Status not reported"
         key = (ip_type, app_num, str(title).lower())
         if key not in seen_patents and (title or app_num):
             seen_patents.add(key)

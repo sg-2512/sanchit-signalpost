@@ -29,6 +29,7 @@ class BudgetTracker:
         max_cost_usd: float = 100.0,
         max_time_seconds: float = 86400.0,
         request_reserve: int = 150,
+        finalization_reserve_seconds: float = 0.0,
     ) -> None:
         self._lock = threading.Lock()
         self._request_owner = threading.local()
@@ -43,6 +44,7 @@ class BudgetTracker:
         self.bytes_received = 0
         self.latencies_ms: list[int] = []
         self._start_time = time.monotonic()
+        self._collection_deadline = self._start_time + max(0.0, max_time_seconds - finalization_reserve_seconds)
 
     @contextmanager
     def attributed_to(self, organisation_number: str):
@@ -63,6 +65,10 @@ class BudgetTracker:
 
     def elapsed_seconds(self) -> float:
         return time.monotonic() - self._start_time
+
+    def remaining_seconds(self) -> float:
+        """Time left for new network work before output finalization."""
+        return max(0.0, self._collection_deadline - time.monotonic())
 
     def remaining_requests(self) -> int:
         with self._lock:
@@ -86,14 +92,12 @@ class BudgetTracker:
                 effective_reserve = max(effective_reserve, min(self.request_reserve, max(0, self.max_requests - 1)))
             if self.requests + self._reserved_requests + effective_reserve >= self.max_requests:
                 return False
-        if self.elapsed_seconds() >= self.max_time_seconds:
-            return False
-        return True
+        return self.remaining_seconds() > 0
 
     def _reserve_request_slots(self, count: int, *, reserve: int = 0, official: bool = False) -> bool:
         """Atomically reserve capacity for a bounded HTTP operation before it starts."""
         with self._lock:
-            if self.elapsed_seconds() >= self.max_time_seconds:
+            if self.remaining_seconds() <= 0:
                 return False
             effective_reserve = reserve
             if not official and self.max_requests >= 50:
@@ -153,7 +157,7 @@ class BudgetTracker:
             return FetchResult(url, 0, 0, 0, error="budget_exhausted", retrieved_at=utc_now())
 
         try:
-            result = _raw_fetch_json(url, timeout=timeout, attempts=attempts)
+            result = _raw_fetch_json(url, timeout=timeout, attempts=attempts, deadline=self._collection_deadline)
         except BaseException:
             self._release_and_record(reserved, actual=0, cost_usd=0.0, bytes_received=0, elapsed_ms=0)
             raise

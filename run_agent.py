@@ -68,14 +68,15 @@ from norway_company_agent.source_policy import (
 )
 from norway_company_agent.identity import apply_entity_identity_gate, published_website_url
 from norway_company_agent.official import fetch_official_modules
-from norway_company_agent.website import fetch_website, normalize_homepage, norwegian_presence_path
-from norway_company_agent.verified_items import first_party_news_about_company, name_in_text, validate_job_item, validate_news_item
+from norway_company_agent.website import fetch_source_page, fetch_website, normalize_homepage, norwegian_presence_path
+from norway_company_agent.verified_items import first_party_news_about_company, is_recruitment_page_url, name_in_text, registered_news_phone, validate_job_item, validate_news_item
 from norway_company_agent.discovery import (
     candidate_site_origin,
     discover_company_websites_keyless,
     extract_email_domain_candidate,
     keyless_search_available,
     probe_heuristic_domain,
+    unfetched_legal_name_domain,
 )
 
 # External connectors (activate based on env vars)
@@ -141,6 +142,14 @@ def apply_live_registry_precedence(profile: dict[str, Any], registry_record: dic
         profile["employees"] = value["employees"]
     if value.get("legal_form"):
         profile["legal_form"] = value["legal_form"]
+    industry = value.get("industry") or value.get("naeringskode1")
+    if isinstance(industry, dict) and industry.get("kode"):
+        profile["industry_code"] = industry["kode"]
+        profile["industry_label"] = industry.get("beskrivelse")
+    address = value.get("business_address") or value.get("forretningsadresse")
+    if isinstance(address, dict) and address.get("kommune"):
+        profile["municipality"] = address["kommune"]
+        profile["municipality_number"] = address.get("kommunenummer")
 
 
 def merge_verified_jobs(site_jobs: list[dict[str, Any]], ats_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -153,6 +162,22 @@ def merge_verified_jobs(site_jobs: list[dict[str, Any]], ats_jobs: list[dict[str
             merged.append(job)
             seen.add(url)
     return merged
+
+
+def inline_career_advert(page: dict[str, Any]) -> dict[str, Any] | None:
+    roles = page.get("inline_recruitment_roles") or []
+    if len(roles) != 1 or not roles[0].get("application_due") or not page.get("retrieved_at"):
+        return None
+    role = roles[0]
+    url = page["url"]
+    return {
+        "title": role["title"], "kind": "company_site_ad",
+        "url": url, "source_url": url, "career_source_url": url,
+        "content_sha256": page["content_sha256"], "ad_text_excerpt": role["excerpt"],
+        "application_due": role["application_due"],
+        "active_listing": {"source_url": url, "content_sha256": page["content_sha256"],
+                           "retrieved_at": page["retrieved_at"]},
+    }
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -170,6 +195,8 @@ def write_jsonl(path: Path, rows: list[dict]) -> None:
 
 def extract_social_observations(profile: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract social handle observations from a profile's verified website."""
+    from norway_company_agent.identity import verified_site_social_links
+
     org = str(profile.get("organisation_number") or "")
     website = (profile.get("evidence") or {}).get("website") or {}
     value = website.get("value") or {}
@@ -180,7 +207,7 @@ def extract_social_observations(profile: dict[str, Any]) -> list[dict[str, Any]]
 
     site_url = str(value.get("final_url") or website.get("source_url") or "")
     retrieved_at = website.get("retrieved_at") or ""
-    social_links = value.get("social_links") or []
+    social_links = verified_site_social_links(profile)
 
     observations = []
     seen: set[tuple[str, str]] = set()
@@ -216,8 +243,8 @@ def extract_social_observations(profile: dict[str, Any]) -> list[dict[str, Any]]
             "acquisition_mode": "permitted_public_page",
             "rights_status": "approved",
             "source_class": "company_site",
-            "evidence_span": f"Verified company website {proof_url} links to a {platform} brand channel: {url}",
-            "metrics": {"platform": platform, "url": url, "relationship_scope": "company_site_linked_brand_channel"},
+            "evidence_span": f"Verified company website {proof_url} links to {url}",
+            "metrics": {"platform": platform, "url": url, "relationship_scope": link["relationship_scope"]},
             "strategy": "website_social_discovery",
         })
     return observations
@@ -259,13 +286,17 @@ def extract_website_news_observations(profile: dict[str, Any]) -> list[dict[str,
             str(item.get("excerpt") or "") if verification == "inline_newsroom"
             else str(item.get("article_text_excerpt") or "")
         )
-        name_in_article = first_party_news_about_company(profile.get("name") or "", title, article_text)
-        valid, _ = validate_news_item(
+        name_in_article = first_party_news_about_company(
+            profile.get("name") or "", title, article_text, site_url=site_url,
+            registered_phone=registered_news_phone(profile) if verification == "article_fetched" else "",
+        )
+        valid, reason = validate_news_item(
             {**item, "url": url, "verification": verification,
              "name_in_article": name_in_article},
             company_name=profile.get("name") or "", site_url=site_url,
         )
         if not valid:
+            profile.setdefault("news_discovery_diagnostics", []).append({"url": url, "stage": "article_validation", "reason": reason})
             continue
         key = item.get("story_key") or url.split("#", 1)[0].rstrip("/")
         if key in seen:
@@ -284,7 +315,7 @@ def extract_website_news_observations(profile: dict[str, Any]) -> list[dict[str,
             "platform": "news",
             "signal_type": "dated_news",
             "source_url": evidence_url,
-            "retrieved_at": retrieved_at,
+            "retrieved_at": item.get("retrieved_at") or retrieved_at,
             "published_at": published_at,
             "content_sha256": digest,
             "exact_entity": True,
@@ -300,6 +331,8 @@ def extract_website_news_observations(profile: dict[str, Any]) -> list[dict[str,
             "source_class": "company_site",
             "evidence_span": article_text[:500],
             "literal_excerpt": article_text[:500],
+            **({"publication_date_evidence": item["publication_date_evidence"]}
+               if item.get("publication_date_evidence") else {}),
             "text": title,
             "metrics": {"title": title, "url": url, "published_at": published_at},
             "strategy": "website_news_discovery",
@@ -583,6 +616,8 @@ def enrich_single_company(
     source_policy: str = OFFICIAL_SAFE,
     max_company_requests: int = 25,
     nav_feed_cache: Path | None = None,
+    *,
+    official_records: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Enrich a single company profile with all available data sources.
 
@@ -592,9 +627,9 @@ def enrich_single_company(
     name = str(profile.get("name") or "")
     observations: list[dict[str, Any]] = []
 
-    # 1. Fetch official BRREG data unconditionally (registry_live, financials, roles, group, locations)
-    records, metrics = fetch_official_modules(org, fetch_modules, fetcher=budget.fetch_json)
-    profile["evidence"].update(records)
+    if official_records is None:
+        official_records, _ = fetch_official_modules(org, fetch_modules, fetcher=budget.fetch_json)
+    profile["evidence"].update(official_records)
 
     # Resilience fallback: if live BRREG queries failed due to IP rate-limiting (HTTP 403) or network issues,
     # fall back to the official verified snapshot data so that no company suffers data drop
@@ -760,6 +795,7 @@ def enrich_single_company(
     patent_obs: list[dict[str, Any]] = []
 
     conflicting_website = None
+    shared_billing_domains: set[str] = set()
 
     def gate_website(record: dict[str, Any]) -> dict[str, Any]:
         nonlocal conflicting_website
@@ -775,14 +811,26 @@ def enrich_single_company(
                     profile["evidence"]["norwegian_website_presence"] = proof
                     break
         assessment = value.get("identity_assessment") or {}
-        conflict = (value.get("entity_identity_assessment") or {}).get("operator_conflict")
+        entity = value.get("entity_identity_assessment") or {}
+        conflict = entity.get("operator_conflict")
+        reasons = assessment.get("reasons") or [record.get("note") or record.get("error") or "no usable page"]
+        if entity and not entity.get("publishable"):
+            reasons = entity.get("veto_reasons") or ["Captured page passed the operator check but did not match enough registry facts"]
+        domain = str(value.get("registered_domain") or "")
+        if value.get("shared_billing") and domain:
+            shared_billing_domains.add(domain)
+            conflicting_website = gated["website"]
+        if domain in shared_billing_domains:
+            reasons = ["The site identifies multiple legal entities in a shared billing section"]
+            assessment.update(publishable=False, status="related_or_uncertain", relationship="ambiguous_or_unproven", reasons=reasons)
+            value["social_links"] = []
         if conflict:
             conflicting_website = gated["website"]
         profile.setdefault("website_attempts", []).append({
             "requested_url": record.get("requested_url"),
             "source_url": record.get("source_url"), "final_url": value.get("final_url"),
             "status": gated["website"].get("status"), "publishable": bool(assessment.get("publishable")),
-            "reasons": assessment.get("reasons") or [record.get("note") or record.get("error") or "no usable page"],
+            "reasons": reasons,
             **({"operator_conflict": conflict} if conflict else {}),
         })
         return gated
@@ -805,29 +853,45 @@ def enrich_single_company(
         site_requests += 1
         return True
 
-    site_budget = SimpleNamespace(try_start_request=start_site_request, record_request=budget.record_request)
+    site_budget = SimpleNamespace(
+        try_start_request=start_site_request,
+        record_request=budget.record_request,
+        remaining_seconds=budget.remaining_seconds,
+    )
 
     def site_key(url: str) -> str:
         parsed = urlsplit(url if "://" in url else "https://" + url)
         return parsed.scheme.lower() + "://" + (parsed.hostname or "").lower() + parsed.path.rstrip("/") + ("?" + parsed.query if parsed.query else "")
 
-    def fetch_company_site(url: str, *, retry_transient: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+    def site_budget_exhausted(record: dict[str, Any]) -> bool:
+        note = str(record.get("note") or "")
+        return note == "request_budget_exhausted" or "website request budget exhausted" in note
+
+    def fetch_company_site(url: str, *, retry_transient: bool = False,
+                           proof_url: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         if url.lower().startswith("http://"):
             secure_url = "https://" + url[7:]
-            secure_record, secure_metrics = fetch_company_site(secure_url, retry_transient=retry_transient)
+            secure_record, secure_metrics = fetch_company_site(secure_url, retry_transient=retry_transient, proof_url=proof_url)
             if secure_record.get("status") == "available":
                 site_records[site_key(url)] = copy.deepcopy(secure_record)
                 return secure_record, secure_metrics
         else:
             secure_metrics = {"requests": 0, "bytes": 0}
         key = site_key(url)
-        if key in site_records:
+        if key in site_records and not proof_url and not site_budget_exhausted(site_records[key]):
             return copy.deepcopy(site_records[key]), {"requests": 0, "bytes": 0}
-        record, metrics = fetch_website(url, budget=site_budget)
+        proof_url = proof_url or (profile.get("verified_site_cache") or {}).get("proof_url")
+        options = {"identity_name": name}
+        if proof_url and not urlsplit(proof_url).path.endswith(".js"):
+            options["proof_url"] = proof_url
+        reg_website = str(reg_live_val.get("hjemmeside") or reg_live_val.get("website") or "")
+        if reg_website and site_key(url) == site_key(reg_website):
+            options["registered_homepage"] = True
+        record, metrics = fetch_website(url, budget=site_budget, **options)
         note = str(record.get("note") or "")
         if (retry_transient and record.get("status") == "source_error" and site_limit - site_requests >= 3
                 and (note == "robots_unavailable" or re.search(r"timed out|HTTP Error 50[0-4]", note, re.I))):
-            record, retry_metrics = fetch_website(url, budget=site_budget)
+            record, retry_metrics = fetch_website(url, budget=site_budget, **options)
             metrics = {key: metrics.get(key, 0) + retry_metrics.get(key, 0) for key in ("requests", "bytes")}
         record["requested_url"] = url
         site_records[key] = copy.deepcopy(record)
@@ -875,6 +939,10 @@ def enrich_single_company(
 
         # Level 1: Official registry URL
         if target_site:
+            if live_site:
+                # Give the declared site room for article verification before
+                # spending the same company allowance on lower-priority leads.
+                site_limit = max(site_limit, effective_company_cap - budget.attributed_request_count() - 2)
             w_rec, w_met = fetch_company_site(target_site, retry_transient=True)
             website_metrics["requests"] += w_met.get("requests", 0)
             website_metrics["bytes"] += w_met.get("bytes", 0)
@@ -885,6 +953,13 @@ def enrich_single_company(
                 if val.get("identity_assessment", {}).get("publishable"):
                     profile["website"] = val.get("final_url") or target_site
                     verified_website = True
+            if not verified_website and w_rec.get("note") == "robots_timeout":
+                # A legacy www alias may be offline. The alternate hostname
+                # must independently pass its own robots and identity checks.
+                parsed = urlsplit(normalize_homepage(target_site) or "")
+                host = parsed.hostname or ""
+                if host.startswith("www.") and parsed.netloc == host:
+                    accept_site_candidate(parsed._replace(netloc=host.removeprefix("www.")).geturl())
 
         # NAV's vacancy feed is indexed once for the whole batch. An employer
         # homepage from a currently ACTIVE ad with an exact org-number match is
@@ -970,13 +1045,6 @@ def enrich_single_company(
                     profile["website"] = val.get("final_url") or places_site
                     verified_website = True
 
-        # Level 3: Free heuristic .no/.com Norwegian domain probe with fast DNS pre-check
-        if not verified_website and can_run_optional(cost=2, reserve=2):
-            probe_heuristic_domain(
-                profile, budget=budget, accept_candidate=accept_site_candidate,
-                max_candidates=2 if is_passive_entity else 8,
-                include_com=not is_passive_entity,
-            )
         if not verified_website and weak_cache_hint and budget.can_proceed(reserve=2):
             accept_site_candidate(cached_site)
 
@@ -988,7 +1056,10 @@ def enrich_single_company(
             and keyless_search_available()
             and can_run_optional(cost=2, reserve=8 if is_passive_entity or not has_reg_web_or_email else 5)
         ):
-            for search_site in discover_company_websites_keyless(profile, budget=budget, max_candidates=1 if is_passive_entity else 2):
+            for search_site in discover_company_websites_keyless(
+                profile, budget=budget, max_candidates=1 if is_passive_entity else 2,
+                legal_pages=not has_reg_web_or_email and not is_passive_entity,
+            ):
                 if site_requests >= site_limit:
                     break
                 if (source_policy == OFFICIAL_SAFE and norwegian_presence_path(search_site)
@@ -998,7 +1069,8 @@ def enrich_single_company(
                         profile["evidence"]["norwegian_website_presence"] = proof
                         continue
                 search_origin = candidate_site_origin(search_site)
-                w_rec, w_met = fetch_company_site(search_origin)
+                proof_url = search_site if urlsplit(search_site).path.strip("/") else None
+                w_rec, w_met = fetch_company_site(search_origin, proof_url=proof_url)
                 website_metrics["requests"] += w_met.get("requests", 0)
                 website_metrics["bytes"] += w_met.get("bytes", 0)
                 gated = gate_website(w_rec)
@@ -1010,6 +1082,13 @@ def enrich_single_company(
                     profile["website"] = val.get("final_url") or search_origin
                     verified_website = True
                     break
+
+        if not verified_website and can_run_optional(cost=2, reserve=2):
+            probe_heuristic_domain(
+                profile, budget=budget, accept_candidate=accept_site_candidate,
+                max_candidates=2 if is_passive_entity else 8,
+                include_com=not is_passive_entity,
+            )
 
         # Level 4b: Wikidata P2333-verified official website (P856)
         if not verified_website and not is_passive_entity and (emp_count >= 15 or form_code_upper == "ASA") and budget.can_proceed(reserve=40):
@@ -1226,6 +1305,20 @@ def enrich_single_company(
                             followup["status"] = "available" if matched else (
                                 "unverified" if followup.get("source_url") else "dns_unresolved")
 
+            registry_crawl = site_records.get(site_key(target_site), {}) if target_site else {}
+            if not verified_website and registry_crawl.get("status") == "available":
+                checked_hosts = {(urlsplit(url).hostname or "").removeprefix("www.")
+                                 for url, record in site_records.items()
+                                 if not site_budget_exhausted(record)}
+                candidate = unfetched_legal_name_domain(profile, checked_hosts)
+                allowance = min(5, effective_company_cap + 4 - budget.attributed_request_count())
+                if candidate and allowance >= 3 and budget.can_proceed(reserve=5):
+                    site_limit = site_requests + allowance
+                    accepted = accept_site_candidate(candidate)
+                    followup["alternate_domain"] = {"source_url": candidate, "status": "available" if accepted else "unverified"}
+                    if accepted:
+                        followup.update(status="available", route="alternate_legal_name_domain", source_url=candidate)
+
         # If no website passed the gate, ensure evidence["website"] exists
         if not verified_website and conflicting_website:
             profile["evidence"]["website"] = conflicting_website
@@ -1264,13 +1357,6 @@ def enrich_single_company(
     # (observations list is initialized at function start and preserves Norid observations)
 
     # Social links from verified website
-    if source_policy == OFFICIAL_SAFE:
-        website_value = (profile["evidence"].get("website", {}).get("value") or {})
-        if "social_links" in website_value:
-            website_value["social_links"] = [
-                item for item in website_value["social_links"]
-                if item.get("platform") not in {"linkedin", "facebook"}
-            ]
     web_social_obs = extract_social_observations(profile)
     observations.extend(web_social_obs)
 
@@ -1278,13 +1364,53 @@ def enrich_single_company(
     web_news_obs = extract_website_news_observations(profile)
     website_value = (profile.get("evidence", {}).get("website", {}).get("value") or {})
     if verified_website:
+        pages = website_value.setdefault("pages", [])
         candidates = list(website_value.get("job_postings") or [])
-        for page in website_value.get("pages") or []:
+        career_retry = {}
+        if can_run_optional(cost=3):
+            site_host = (urlsplit(profile["website"]).hostname or "").removeprefix("www.")
+            seen_pages = {site_key(page["url"]) for page in pages if page.get("url")}
+            for error in website_value.get("crawl_errors") or []:
+                url = str(error.get("url") or "")
+                parsed = urlsplit(url)
+                if (parsed.scheme != "https" or (parsed.hostname or "").removeprefix("www.") != site_host
+                        or not is_recruitment_page_url(url) or site_key(url) in seen_pages
+                        or not site_budget_exhausted({"note": error.get("error")})):
+                    continue
+                site_limit = site_requests + 3
+                page, problem = fetch_source_page(url, budget=site_budget)
+                career_retry = {"career_page_retries": 1}
+                if page and (urlsplit(page["url"]).hostname or "").removeprefix("www.") == site_host:
+                    pages.append(page)
+                    career_retry["career_pages_recovered"] = 1
+                else:
+                    career_retry["career_page_retry_failures"] = 1
+                    if problem:
+                        website_value["crawl_errors"].append({"url": url, "error": problem})
+                break
+        inline_adverts = []
+        for page in pages:
             candidates.extend(page.get("job_postings") or [])
+            if advert := inline_career_advert(page):
+                inline_adverts.append(advert)
         locations = (profile["evidence"].get("locations", {}).get("value") or {}).get("locations") or []
         subunit_orgs = [str(unit["organisation_number"]) for unit in locations if unit.get("organisation_number")]
+        if source_policy == OFFICIAL_SAFE and published_website_url(profile["evidence"]["website"]) and budget.max_requests >= 200:
+            nav_links = tuple(dict.fromkeys(
+                candidate["url"] for candidate in candidates
+                if str(candidate.get("url") or "").startswith("https://arbeidsplassen.nav.no/stillinger")
+            ))
+            if nav_links:
+                nav_feed_diagnostics["career_links"] = len(nav_links)
+                if nav_feed_diagnostics["feed_state"] != "registered_token_required":
+                    linked_jobs, _, linked_diagnostics = nav_feed_jobs_for_company(
+                        name, org, subunits=locations, budget=budget, cache_path=nav_feed_cache, career_links=nav_links,
+                    )
+                    nav_feed_jobs = list({job["id"]: job for job in (*nav_feed_jobs, *linked_jobs)}.values())[:3]
+                    nav_feed_diagnostics["career_link_candidates"] = linked_diagnostics["candidate_ads"]
+                    nav_feed_diagnostics["verified_ads"] = len(nav_feed_jobs)
         job_request_cap = max(0, min(effective_company_cap - budget.attributed_request_count(), budget.remaining_requests() - 1))
-        job_diagnostics = {"request_allowance": min(6, job_request_cap)}
+        job_diagnostics = {"request_allowance": min(6, job_request_cap), **career_retry}
         website_value["job_diagnostics"] = job_diagnostics
         ats_verified_jobs = verified_career_jobs(
             candidates, site_url=profile["website"], company_name=name, org=org,
@@ -1293,9 +1419,8 @@ def enrich_single_company(
         # The website crawler may already have fetched and verified individual
         # adverts. Preserve those when ATS discovery returns no additional ads.
         website_value["verified_job_adverts"] = merge_verified_jobs(
-            website_value.get("verified_job_adverts") or [], ats_verified_jobs,
+            website_value.get("verified_job_adverts") or [], [*ats_verified_jobs, *inline_adverts],
         )
-        pages = website_value.setdefault("pages", [])
         known_pages = {page.get("url") for page in pages}
         for advert in ats_verified_jobs:
             if advert.get("kind") == "company_site_ad" and advert["url"] not in known_pages:
@@ -1337,8 +1462,10 @@ def enrich_single_company(
     # 7. YouTube Data API connector
     yt_obs: list[dict[str, Any]] = []
     if source_policy == OFFICIAL_SAFE and verified_website and youtube_available() and can_run_optional(cost=1):
+        from norway_company_agent.identity import verified_site_social_links
+
         yt_obs = fetch_linked_youtube_data(
-            org, website_value.get("social_links") or [], site_url=profile["website"], budget=budget,
+            org, verified_site_social_links(profile), site_url=profile["website"], budget=budget,
         )
         observations.extend(yt_obs)
     if source_policy == EXPERIMENTAL and not is_passive_entity and (emp_count >= 5 or verified_website) and youtube_available() and budget.can_proceed(reserve=25):
@@ -1432,9 +1559,11 @@ def enrich_single_company(
             "verification": o.get("verification") or ("site_listing" if "company_site" in str(o.get("source_class") or "") else ""),
             "name_in_article": bool(o.get("name_in_article")),
         }
-        ok, _ = validate_news_item(cand, company_name=c_name, site_url=site_url)
+        ok, reason = validate_news_item(cand, company_name=c_name, site_url=site_url)
         if ok:
             all_news_obs.append(o)
+        else:
+            profile.setdefault("news_discovery_diagnostics", []).append({"url": u, "stage": "claim_validation", "reason": reason})
     observations.extend(all_news_obs)
 
     if all_news_obs:
@@ -1779,6 +1908,8 @@ def main() -> int:
                         help="Reuse saved profiles, re-fetch using saved website hints, or collect fresh without seed hints")
     parser.add_argument("--previous-profiles", type=Path, help="Earlier profiles.jsonl to compare with a fresh run. Use a separate output directory.")
     parser.add_argument("--fast-bulk", action="store_true", help="Enable high-throughput bulk enrichment for 5,000+ company stress runs")
+    parser.add_argument("--registry-contact-proof", action="store_true",
+                        help="Pilot corroboration with contacts unique to one organisation in the bulk registry")
     parser.add_argument("--seed-dirs", default="", help="Comma-separated prior output directories to reuse verified live profiles from")
     parser.add_argument("--nav-feed-cache", default="out/nav-feed-index.json", help="Local checkpoint for a registered NAV feed")
     parser.add_argument(
@@ -1848,6 +1979,7 @@ def main() -> int:
         max_cost_usd=effective_max_cost,
         max_time_seconds=effective_max_time,
         request_reserve=protected_request_reserve,
+        finalization_reserve_seconds=min(30.0, effective_max_time * 0.05),
     )
 
     # Output paths
@@ -1919,7 +2051,9 @@ def main() -> int:
 
     wanted_set = set(orgs)
     for sp in seed_paths:
-        sp_prof = sp / "profiles.jsonl"
+        sp_prof = sp / "research-state.jsonl"
+        if not sp_prof.exists():
+            sp_prof = sp / "profiles.jsonl"
         sp_obs = sp / "all-observations.jsonl"
         if sp_prof.exists():
             newly_seeded: set[str] = set()
@@ -1951,6 +2085,8 @@ def main() -> int:
         resumed_observations.clear()
     reused_orgs = set(state)
     if state:
+        for profile in state.values():
+            apply_live_registry_precedence(profile, (profile.get("evidence") or {}).get("registry_live") or {})
         if args.source_policy == OFFICIAL_SAFE:
             verified_site_orgs = set()
             for org, profile in state.items():
@@ -1961,8 +2097,19 @@ def main() -> int:
                     verified_site_orgs.add(org)
             website_strategies = {"website_news_discovery", "website_social_discovery", "company_site_job", "youtube_linked_channel_api"}
             resumed_observations = [row for row in resumed_observations
-                                    if row.get("strategy") not in website_strategies
-                                    or row.get("organisation_number") in verified_site_orgs]
+                                    if row.get("strategy") != "website_social_discovery"
+                                    and (row.get("strategy") not in website_strategies
+                                         or row.get("organisation_number") in verified_site_orgs)]
+            resumed_observations = [
+                row for row in resumed_observations
+                if row.get("strategy") != "website_news_discovery" or validate_news_item(
+                    {**row, "url": row.get("article_url") or row.get("source_url"), "title": row.get("text")},
+                    company_name=state[row["organisation_number"]].get("name") or "",
+                    site_url=state[row["organisation_number"]].get("website") or "",
+                )[0]
+            ]
+            for profile in state.values():
+                resumed_observations.extend(extract_social_observations(profile))
         existing_ids = {ob.get("id") for ob in resumed_observations}
         for prof_obj in state.values():
             for ob in extract_website_job_observations(prof_obj):
@@ -1987,17 +2134,34 @@ def main() -> int:
 
     all_observations: list[dict[str, Any]] = list(resumed_observations)
     pending_profiles = [profile for profile in profiles if profile["organisation_number"] not in state]
+    if args.registry_contact_proof and Path(args.bulk).is_file() and pending_profiles:
+        from norway_company_agent.discovery import registry_contact_counts
+
+        distinct_contacts = registry_contact_counts(args.bulk, pending_profiles)
+        for profile in pending_profiles:
+            profile["distinct_registry_contacts"] = distinct_contacts.get(profile["organisation_number"], [])
     completed = len(state)
-    def worker_fn(profile, fetch_modules, requested_modules, budget, source_policy, company_budget_pace):
+    def collect_official(org: str) -> dict[str, Any]:
+        with budget.attributed_to(org):
+            records, _ = fetch_official_modules(org, fetch_modules, fetcher=budget.fetch_json)
+            return records
+
+    def worker_fn(profile, official_future):
         with budget.attributed_to(str(profile["organisation_number"])):
-            return enrich_single_company(profile, fetch_modules, requested_modules, budget, source_policy, company_budget_pace,
-                                         nav_feed_cache=Path(args.nav_feed_cache))
+            return enrich_single_company(
+                profile, fetch_modules, requested_modules, budget, args.source_policy, company_budget_pace,
+                nav_feed_cache=Path(args.nav_feed_cache), official_records=official_future.result(),
+            )
     progress_step = 500 if len(profiles) >= 2000 else 10
 
-    # Enrich pending companies in parallel
+    # Queue registry work for the whole batch ahead of any optional crawling.
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        official_futures = {
+            profile["organisation_number"]: pool.submit(collect_official, profile["organisation_number"])
+            for profile in pending_profiles
+        }
         futures = {
-            pool.submit(worker_fn, profile, fetch_modules, requested_modules, budget, args.source_policy, company_budget_pace): profile["organisation_number"]
+            pool.submit(worker_fn, profile, official_futures[profile["organisation_number"]]): profile["organisation_number"]
             for profile in pending_profiles
         }
         for future in as_completed(futures):
@@ -2032,6 +2196,19 @@ def main() -> int:
 
     # Merge completed state back into profiles order
     profiles = [state.get(org, p) for org, p in zip(orgs, profiles)]
+    cleaning_register_diagnostics = {"state": "not_requested", "companies_checked": 0, "records": 0}
+    if args.source_policy == OFFICIAL_SAFE:
+        from norway_company_agent.connectors.regulatory_licenses import fetch_cleaning_register
+
+        cleaning_orgs = {
+            str(p["organisation_number"]) for p in pending_profiles
+            if str(p.get("industry_code") or "").startswith("81.2")
+        }
+        cleaning_rows, cleaning_state = fetch_cleaning_register(cleaning_orgs, budget=budget)
+        all_observations.extend(cleaning_rows)
+        cleaning_register_diagnostics = {
+            "state": cleaning_state, "eligible_companies": len(cleaning_orgs), "records": len(cleaning_rows),
+        }
     budget_report = budget.report()
     request_attribution = budget_report["request_attribution"]
     for profile in profiles:
@@ -2045,7 +2222,6 @@ def main() -> int:
         })
 
     completed_at = utc_now()
-    wall_elapsed = time.monotonic() - wall_start
 
     # Keep rejected routes for the learning harness, but remove them before
     # scoring, audit, showcase, or profile-claim publication.
@@ -2056,10 +2232,21 @@ def main() -> int:
     # Generate an explicitly unreviewed audit queue. Never seed reviewer verdicts
     # from fields asserted by the agent itself.
     profile_by_org = {str(profile.get("organisation_number")): profile for profile in profiles}
+    for profile in profiles:
+        profile.pop("ip_registry_observations", None)
+        profile.pop("regulatory_observations", None)
     label_rows = []
     for obs in publishable_observations:
         if not publishable_observation(obs):
             continue
+        if obs.get("signal_type") == "patent_trademark_record" and obs.get("platform") == "patentstyret":
+            ip_profile = profile_by_org.get(str(obs.get("organisation_number")))
+            if ip_profile is not None:
+                ip_profile.setdefault("ip_registry_observations", []).append(obs)
+        if obs.get("strategy") == "arbeidstilsynet_cleaning_register":
+            regulatory_profile = profile_by_org.get(str(obs.get("organisation_number")))
+            if regulatory_profile is not None:
+                regulatory_profile.setdefault("regulatory_observations", []).append(obs)
         profile = profile_by_org.get(str(obs.get("organisation_number")), {})
         legal_identity = profile.get("legal_identity") or {}
         label_rows.append({
@@ -2134,12 +2321,13 @@ def main() -> int:
     # The same budget snapshot backs the envelopes and run report.
 
     # Evaluation Contract Measurement schema
-    claim_fields = ["legal_identity", "company_status", "official_website", "registry_declared_website", "norwegian_website_presence",
+    claim_fields = ["legal_identity", "company_status", "registered_business_activity", "statutory_business_purpose",
+                    "official_website", "registry_declared_website", "norwegian_website_presence",
                     "group_website_company_page",
                     "registry_website_redirect", "annual_accounts", "annual_accounts_status", "annual_accounts_comparison",
                     "roles", "operating_locations", "registered_subunit_trading_names", "workforce_source_counts",
                     "group_membership", "hiring_status", "hiring_signal", "first_party_recruitment_notice", "accounting_obligation", "dated_news",
-                    "job_postings", "construction_approval", "registry_events"]
+                    "job_postings", "construction_approval", "cleaning_register_status", "registry_events"]
     per_field = {}
     abstentions = {"total": 0, "by_state": {}, "by_field": {}}
     for env in envelopes:
@@ -2158,15 +2346,16 @@ def main() -> int:
             "recall": None,
         }
 
-    website_funnel = dict.fromkeys(("registry_declared", "attempted", "fetched", "exact_operator_published",
+    website_funnel = dict.fromkeys(("registry_declared", "published_registry_declarations", "attempted", "fetched", "exact_operator_published",
                                   "scoped_group_page_published", "conflicting_operator", "blocked",
                                   "failed", "unverified", "unattempted"), 0)
     for envelope, profile in zip(envelopes, profiles):
         available = {c["field"]: c["value"] for c in envelope["claims"] if c["availability"] == "available"}
-        declared = available.get("registry_declared_website")
+        declared = (profile.get("registry_website_declaration") or {}).get("value")
         if not declared:
             continue
         website_funnel["registry_declared"] += 1
+        website_funnel["published_registry_declarations"] += int("registry_declared_website" in available)
         try:
             target = (normalize_homepage(declared) or "").rstrip("/")
         except ValueError:
@@ -2244,7 +2433,6 @@ def main() -> int:
         "run_id": args.run_id,
         "started_at": started_at,
         "completed_at": completed_at,
-        "wall_clock_seconds": round(wall_elapsed, 1),
         "expected_count": len(orgs),
         "emitted_envelopes": len(envelopes),
         "profiles_fetched_this_run": len(profiles) - len(reused_orgs),
@@ -2260,7 +2448,6 @@ def main() -> int:
             "p95_ms": budget_report["p95_ms"],
             "third_party_cost_usd": budget_report["total_cost_usd"],
         },
-        "resource_budget_passed": budget_report["total_requests"] <= effective_max_requests and budget_report["elapsed_seconds"] <= effective_max_time and budget_report["total_cost_usd"] <= effective_max_cost,
         "measurements": measurements,
         "budget": budget_report,
         "external_connectors": {
@@ -2278,6 +2465,7 @@ def main() -> int:
         },
         "connector_diagnostics": {
             "google_places": places_status(),
+            "arbeidstilsynet_cleaning_register": cleaning_register_diagnostics,
             "tavily_keyless_search": {
                 "configured": keyless_search_available(),
                 "publication": "candidate discovery only; destination must pass exact-company verification",
@@ -2379,7 +2567,10 @@ def main() -> int:
         "refresh_replay": False,
     }
     # Write all data files first so external audit and downstream tools can access them
-    write_jsonl(profiles_out, profiles)
+    public_profiles = [item["profile"] for item in envelopes]
+    if args.source_policy == OFFICIAL_SAFE:
+        write_jsonl(out_dir / "research-state.jsonl", profiles)
+    write_jsonl(profiles_out, public_profiles)
     write_jsonl(envelopes_out, envelopes)
     write_jsonl(observations_out, all_observations)
     write_jsonl(out_dir / "quarantined-observations.jsonl", quarantined_observations)
@@ -2470,8 +2661,6 @@ def main() -> int:
     }
 
     # Write reports and metadata
-    batch_report_out.write_text(json.dumps(batch_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    (out_dir / "run-report.json").write_text(json.dumps(batch_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     external_report_out.write_text(json.dumps(external_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     score_report_out.write_text(json.dumps(score_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (out_dir / "research-report.json").write_text(json.dumps(research_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -2486,6 +2675,7 @@ def main() -> int:
             identity = value.get("identity_assessment") or {}
             url = value.get("final_url") or profile.get("website")
             if website.get("status") == "available" and identity.get("publishable") and url:
+                proof_url = (value.get("operator_proof") or {}).get("source_url")
                 verified_cache_rows.append({
                     "organisation_number": str(profile.get("organisation_number") or ""),
                     "url": str(url),
@@ -2493,6 +2683,7 @@ def main() -> int:
                     "verified_at": website.get("retrieved_at"),
                     "source_content_sha256": website.get("content_sha256"),
                     "cache_policy": "revalidation_only",
+                    **({"proof_url": proof_url} if proof_url else {}),
                 })
         if verified_cache_rows:
             verified_cache_rows.sort(key=lambda r: r["organisation_number"])
@@ -2509,7 +2700,7 @@ def main() -> int:
         from norway_company_agent.showcase import write_showcase_html
         showcase_limit = min(max(100, len(profiles)), 500)
         showcase_out = out_dir / "showcase.html"
-        write_showcase_html(profiles, publishable_observations, showcase_out, limit=showcase_limit,
+        write_showcase_html(public_profiles, publishable_observations, showcase_out, limit=showcase_limit,
                             reviewed_observations=int(external_report.get("published_audited") or 0))
         html_bytes = showcase_out.read_bytes()
         (out_dir / "index.html").write_bytes(html_bytes)
@@ -2521,6 +2712,17 @@ def main() -> int:
         print(f"[INFO] Interactive showcase generated at {showcase_out}")
     except Exception as exc:
         print(f"[WARN] Failed to generate interactive showcase: {exc}")
+
+    wall_elapsed = time.monotonic() - wall_start
+    batch_report["wall_clock_seconds"] = round(wall_elapsed, 1)
+    batch_report["resource_budget_passed"] = (
+        budget_report["total_requests"] <= effective_max_requests
+        and wall_elapsed <= effective_max_time
+        and budget_report["total_cost_usd"] <= effective_max_cost
+    )
+    batch_report_json = json.dumps(batch_report, ensure_ascii=False, indent=2) + "\n"
+    batch_report_out.write_text(batch_report_json, encoding="utf-8")
+    (out_dir / "run-report.json").write_text(batch_report_json, encoding="utf-8")
 
     # Summary
     print(f"\n{'='*70}")

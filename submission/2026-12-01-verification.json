@@ -1,0 +1,348 @@
+{
+  "schema_version": 1,
+  "scope": "Local live smoke tests. External exact-company precision and Builderr scoring are unmeasured.",
+  "retention_100": {
+    "run_id": "submission-retention-100-final-20261201",
+    "started_at": "2026-12-01T10:21:11.623948Z",
+    "completed_at": "2026-12-01T10:40:55.529602Z",
+    "expected_count": 100,
+    "emitted_envelopes": 100,
+    "input_sha256": "ca31500aab74f67c6ebea0cf53adc13553784cb70a902c75d850cda426e70f98",
+    "registry_snapshot_sha256": "90d394deca1e12a3808e4f87fee4ab01a31c23c849f4b44271cad7208d751e12",
+    "source_policy": "official_safe",
+    "resume_mode": "refresh",
+    "requests": 1495,
+    "request_limit": 2000,
+    "api_cost_usd": 0.0,
+    "api_cost_limit_usd": 0.0,
+    "wall_seconds": 1187.6,
+    "wall_limit_seconds": 2700,
+    "coverage": {
+      "verified_website_companies": 22,
+      "careers_page_companies": 5,
+      "dated_news_companies": 2,
+      "dated_news_items": 3,
+      "recruitment_notice_companies": 3,
+      "active_job_companies": 1,
+      "active_job_items": 3
+    },
+    "checks": {
+      "report_kind": "submission_readiness_v1",
+      "input_companies": 100,
+      "emitted_envelopes": 100,
+      "available_claims": 1475,
+      "available_claims_with_linked_evidence": 1475,
+      "source_policy": "official_safe",
+      "run_report_present": true,
+      "source_rights_registry_present": true,
+      "passed": true,
+      "errors": [],
+      "note": "Passing this check verifies the local output contract only. Builderr independently determines score and qualification."
+    },
+    "external_connectors": {
+      "google_news_rss": false,
+      "news_credibility_engine": true,
+      "linkedin_guest_discovery": false,
+      "google_places_candidate_discovery": false,
+      "youtube_data_api": false,
+      "youtube_linked_channel_api": false,
+      "tavily_keyless_candidate_search": false,
+      "social_discovery": false,
+      "wikidata_website_candidate_discovery": true,
+      "enhetsregisteret_subunits": true,
+      "patentstyret_nipo": false
+    },
+    "public_input": "2026-12-01-retention-100-input.jsonl",
+    "public_input_sha256": "24859fff97216121151f7e48c0b015d84f4e9a96ff0a1d98a6e6f29ea12a9e30",
+    "envelope_validation": {
+      "passed": true,
+      "checks": {
+        "exact_expected_count": true,
+        "unique_organisation_numbers": true,
+        "all_entity_states_terminal": true,
+        "all_module_states_terminal": true,
+        "zero_silent_drops": true,
+        "semantic_consistency": true
+      },
+      "invalid_states": [],
+      "semantic_issues": []
+    },
+    "resource_budget_passed": true,
+    "batch_report": "2026-12-01-retention-100-batch-report.json"
+  },
+  "unseen_100": {
+    "run_id": "submission-unseen-100-final-20261201",
+    "started_at": "2026-12-01T10:21:09.122120Z",
+    "completed_at": "2026-12-01T10:40:24.169277Z",
+    "expected_count": 100,
+    "emitted_envelopes": 100,
+    "input_sha256": "47f2b66115ec9d6e3b04adf0ba2a38df612943aa516ffdac6c93f36a9a86528f",
+    "registry_snapshot_sha256": "90d394deca1e12a3808e4f87fee4ab01a31c23c849f4b44271cad7208d751e12",
+    "source_policy": "official_safe",
+    "resume_mode": "refresh",
+    "requests": 1500,
+    "request_limit": 2000,
+    "api_cost_usd": 0.0,
+    "api_cost_limit_usd": 0.0,
+    "wall_seconds": 1160.9,
+    "wall_limit_seconds": 2700,
+    "coverage": {
+      "verified_website_companies": 21,
+      "careers_page_companies": 1,
+      "dated_news_companies": 1,
+      "dated_news_items": 1,
+      "recruitment_notice_companies": 0,
+      "active_job_companies": 0,
+      "active_job_items": 0
+    },
+    "checks": {
+      "report_kind": "submission_readiness_v1",
+      "input_companies": 100,
+      "emitted_envelopes": 100,
+      "available_claims": 1439,
+      "available_claims_with_linked_evidence": 1439,
+      "source_policy": "official_safe",
+      "run_report_present": true,
+      "source_rights_registry_present": true,
+      "passed": true,
+      "errors": [],
+      "note": "Passing this check verifies the local output contract only. Builderr independently determines score and qualification."
+    },
+    "external_connectors": {
+      "google_news_rss": false,
+      "news_credibility_engine": true,
+      "linkedin_guest_discovery": false,
+      "google_places_candidate_discovery": false,
+      "youtube_data_api": false,
+      "youtube_linked_channel_api": false,
+      "tavily_keyless_candidate_search": false,
+      "social_discovery": false,
+      "wikidata_website_candidate_discovery": true,
+      "enhetsregisteret_subunits": true,
+      "patentstyret_nipo": false
+    },
+    "public_input": "2026-12-01-unseen-100-input.jsonl",
+    "public_input_sha256": "58e0434454465d92456f392cfc0cdff3b0d18772950fa625ae9e8a2f0afaf6b7",
+    "envelope_validation": {
+      "passed": true,
+      "checks": {
+        "exact_expected_count": true,
+        "unique_organisation_numbers": true,
+        "all_entity_states_terminal": true,
+        "all_module_states_terminal": true,
+        "zero_silent_drops": true,
+        "semantic_consistency": true
+      },
+      "invalid_states": [],
+      "semantic_issues": []
+    },
+    "resource_budget_passed": true,
+    "batch_report": "2026-12-01-unseen-100-batch-report.json"
+  },
+  "retention_batch_selection": {
+    "previous_input": "out\\fresh-job-news-100-20261130\\input.jsonl",
+    "retained_count": 97,
+    "added_controls": [
+      "920295932",
+      "921185952",
+      "965257551"
+    ],
+    "replacement_rule": "Replace the last non-control inputs in original order",
+    "removed_orgs": [
+      "886266642",
+      "884989442",
+      "977127335"
+    ],
+    "control_orgs": [
+      "919559381",
+      "920295932",
+      "921185952",
+      "959617929",
+      "965257551",
+      "991692800",
+      "997808266",
+      "998204267"
+    ]
+  },
+  "unseen_batch_selection": {
+    "seed": 12012026,
+    "design": "stratified",
+    "composition": {
+      "other_without_website": 50,
+      "registry_website": 50
+    },
+    "excluded_orgs": 35915,
+    "exclusion_sha256": "694747313e028a9ef924b768a8170051692504d7344a2bf457d34f9072c7c721",
+    "universe_sha256": "1c89710e5b01f8617e86d09fbdff4a52f2f8dbbba297e74f7164b5984f5a0384",
+    "selected_ids_sha256": "ee2b354fdae7747f980c6a193896fc65c53bf5bd2b41b9590f195c006bd2fb6a",
+    "scope": "New to saved live-research batches. Historical registry-only bulk exports covered the universe.",
+    "overlap_with_retention": 0
+  },
+  "pilot_control_results": {
+    "919559381": {
+      "pilot": {
+        "recruitment_roles": [
+          "sjåfører"
+        ],
+        "notice_url": "https://www.swifttaxi.no/ledige-stillinger",
+        "vacancy_urls": []
+      },
+      "full_batch": {
+        "recruitment_roles": [
+          "sjåfører"
+        ],
+        "notice_url": "https://www.swifttaxi.no/ledige-stillinger",
+        "vacancy_urls": []
+      },
+      "all_pilot_roles_retained": true,
+      "all_pilot_adverts_retained": true
+    },
+    "997808266": {
+      "pilot": {
+        "recruitment_roles": [
+          "Kundeveileder ved check-in maskiner",
+          "Sesongarbeider dekkskift/hjulskift/truck/sjåfør"
+        ],
+        "notice_url": "https://www.mittdekkhotell.no/stilling",
+        "vacancy_urls": []
+      },
+      "full_batch": {
+        "recruitment_roles": [
+          "Kundeveileder ved check-in maskiner",
+          "Sesongarbeider dekkskift/hjulskift/truck/sjåfør"
+        ],
+        "notice_url": "https://www.mittdekkhotell.no/stilling",
+        "vacancy_urls": []
+      },
+      "all_pilot_roles_retained": true,
+      "all_pilot_adverts_retained": true
+    },
+    "959617929": {
+      "pilot": {
+        "recruitment_roles": [
+          "Service Tekniker"
+        ],
+        "notice_url": "https://aanestad-service.no/jobb-hos-oss/",
+        "vacancy_urls": []
+      },
+      "full_batch": {
+        "recruitment_roles": [
+          "Service Tekniker"
+        ],
+        "notice_url": "https://aanestad-service.no/jobb-hos-oss/",
+        "vacancy_urls": []
+      },
+      "all_pilot_roles_retained": true,
+      "all_pilot_adverts_retained": true
+    },
+    "965257551": {
+      "pilot": {
+        "recruitment_roles": [],
+        "notice_url": null,
+        "vacancy_urls": []
+      },
+      "full_batch": {
+        "recruitment_roles": [],
+        "notice_url": null,
+        "vacancy_urls": []
+      },
+      "all_pilot_roles_retained": true,
+      "all_pilot_adverts_retained": true
+    },
+    "991692800": {
+      "pilot": {
+        "recruitment_roles": [],
+        "notice_url": null,
+        "vacancy_urls": []
+      },
+      "full_batch": {
+        "recruitment_roles": [],
+        "notice_url": null,
+        "vacancy_urls": []
+      },
+      "all_pilot_roles_retained": true,
+      "all_pilot_adverts_retained": true
+    },
+    "921185952": {
+      "pilot": {
+        "recruitment_roles": [],
+        "notice_url": null,
+        "vacancy_urls": []
+      },
+      "full_batch": {
+        "recruitment_roles": [],
+        "notice_url": null,
+        "vacancy_urls": []
+      },
+      "all_pilot_roles_retained": true,
+      "all_pilot_adverts_retained": true
+    },
+    "998204267": {
+      "pilot": {
+        "recruitment_roles": [],
+        "notice_url": null,
+        "vacancy_urls": []
+      },
+      "full_batch": {
+        "recruitment_roles": [],
+        "notice_url": null,
+        "vacancy_urls": []
+      },
+      "all_pilot_roles_retained": true,
+      "all_pilot_adverts_retained": true
+    },
+    "920295932": {
+      "pilot": {
+        "recruitment_roles": [],
+        "notice_url": null,
+        "vacancy_urls": [
+          "https://jobb.motek.no/jobs/8651850-salgsrepresentant-infrastruktur-og-anlegg-midt-norge",
+          "https://jobb.motek.no/jobs/8662194-salgsingenior-oslo",
+          "https://jobb.motek.no/jobs/8664980-har-du-lyst-til-a-jobbe-som-butikkselger-men-ikke-pa-lordager"
+        ]
+      },
+      "full_batch": {
+        "recruitment_roles": [],
+        "notice_url": null,
+        "vacancy_urls": [
+          "https://jobb.motek.no/jobs/8651850-salgsrepresentant-infrastruktur-og-anlegg-midt-norge",
+          "https://jobb.motek.no/jobs/8662194-salgsingenior-oslo",
+          "https://jobb.motek.no/jobs/8664980-har-du-lyst-til-a-jobbe-som-butikkselger-men-ikke-pa-lordager"
+        ]
+      },
+      "all_pilot_roles_retained": true,
+      "all_pilot_adverts_retained": true
+    }
+  },
+  "matched_prior_batch_comparison": {
+    "companies": 97,
+    "prior": {
+      "verified_website_companies": 22,
+      "careers_page_companies": 4,
+      "dated_news_companies": 2,
+      "dated_news_items": 3,
+      "recruitment_notice_companies": 0,
+      "active_job_companies": 0,
+      "active_job_items": 0
+    },
+    "current": {
+      "verified_website_companies": 20,
+      "careers_page_companies": 4,
+      "dated_news_companies": 2,
+      "dated_news_items": 3,
+      "recruitment_notice_companies": 3,
+      "active_job_companies": 0,
+      "active_job_items": 0
+    }
+  },
+  "strategy_manifest_sha256": "ff28f076292defb1e03e42fa22c2f2328960d4600a1fa4d387603c0b465120cc",
+  "runtime_options": {
+    "workers": 16,
+    "source_policy": "official_safe",
+    "resume_mode": "refresh",
+    "registered_nav_access": false,
+    "max_requests": 2000,
+    "max_time_seconds": 2700,
+    "max_cost_usd": 0
+  }
+}

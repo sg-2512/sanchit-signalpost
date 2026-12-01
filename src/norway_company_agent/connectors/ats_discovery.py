@@ -140,7 +140,9 @@ def verified_career_jobs(
         if host.endswith(".myworkdayjobs.com") or board_endpoint(url):
             return 0
         path = urllib.parse.urlsplit(url).path.rstrip("/")
-        return 1 if "/jobs/" in path or path.endswith("/jobs") else 2
+        if registered_domain(url) == site_domain and (path.endswith("/jobs") or host.split(".")[0] in {"careers", "karriere", "jobs", "jobb"} and not path):
+            return 1
+        return 2 if "/jobs/" in path else 3
 
     for candidate in sorted(candidates, key=priority):
         if remaining < 1:
@@ -173,7 +175,7 @@ def verified_career_jobs(
         path = urllib.parse.urlsplit(url).path
         first_party_jobs_index = first_party and (
             path.rstrip("/") == "/jobs"
-            or (not path.strip("/") and host.split(".")[0] in {"careers", "karriere", "jobs"})
+            or (not path.strip("/") and host.split(".")[0] in {"careers", "karriere", "jobs", "jobb"})
         )
         individual_ad = not is_hub_url(url) and (not workday or "/job/" in path)
         active_listing = listed_adverts(url, read) if public_board else {}
@@ -200,12 +202,16 @@ def verified_career_jobs(
                     company_listing = {"source_url": url, "content_sha256": hashlib.sha256(listing_raw).hexdigest(),
                                        "retrieved_at": datetime.now(timezone.utc).isoformat()}
                 if not ad_urls and index_url and index_url.rstrip("/") != url.rstrip("/") and remaining >= 2 and robots.can_fetch(index_url, CRAWLER_AGENT):
-                    index = BeautifulSoup(read(index_url), "html.parser")
+                    index_raw = read(index_url)
+                    index = BeautifulSoup(index_raw, "html.parser")
                     for anchor in index.select("a[href]"):
                         address = urllib.parse.urljoin(index_url, str(anchor["href"]))
                         parsed = urllib.parse.urlsplit(address)
                         if parsed.scheme == "https" and parsed.netloc == urllib.parse.urlsplit(url).netloc and re.fullmatch(pattern, parsed.path):
                             ad_urls.append(parsed._replace(query="", fragment="").geturl())
+                    if first_party_jobs_index and ad_urls:
+                        company_listing = {"source_url": index_url, "content_sha256": hashlib.sha256(index_raw).hexdigest(),
+                                           "retrieved_at": datetime.now(timezone.utc).isoformat()}
         if workday and not ad_urls:
             portal = re.sub(r"^/[a-z]{2}-[a-z]{2}(?=/)", "", path.rstrip("/"), flags=re.I)
             sitemap = next((
@@ -258,14 +264,18 @@ def verified_career_jobs(
                 if company_listing and item["url"].rstrip("/") == ad_url.rstrip("/"):
                     brand = re.sub(r"\s+(?:as|asa)$", "", legal_name)
                     local_brand = site_domain.endswith(".no") and employer_name in {brand + " norway", brand + " norge"}
-                    if declared_org or employer_name == legal_name or local_brand:
+                    same_brand_domain = site_domain.endswith(".no") and employer_name == brand and (
+                        re.sub(r"[^a-z0-9]", "", brand) == site_domain.removesuffix(".no")
+                    )
+                    if declared_org or employer_name == legal_name or local_brand or same_brand_domain:
                         ad_content = soup.select_one("main") or soup.body or soup
                         ad_text = ad_content.get_text(" ", strip=True)
                         posted = parse_iso_date(item.get("published_at"))
                         deadline = extract_job_deadline(ad_text)
-                        closes = parse_iso_date(deadline) or parse_iso_date(item.get("valid_through"))
-                        if not deadline and closes and closes > (posted or today) + timedelta(days=366):
-                            closes = None  # A distant schema sentinel is not an application deadline.
+                        schema_close = parse_iso_date(item.get("valid_through"))
+                        if schema_close and schema_close > (posted or today) + timedelta(days=366):
+                            schema_close = None  # A distant schema sentinel is not an application deadline.
+                        closes = min(filter(None, (parse_iso_date(deadline), schema_close)), default=None)
                         application = re.search(r"\b(?:søk (?:her|nå|på stillingen)|søknad(?:sfrist)?|apply(?: now)?|application)\b", ad_text, re.I)
                         closed = re.search(r"søknadsfristen (?:er )?utløpt|stillingen er besatt|no longer accepting|position has (?:closed|been filled)", ad_text, re.I)
                         if (len(ad_text) >= 180 and application and not closed
@@ -273,7 +283,7 @@ def verified_career_jobs(
                                 and not is_generic_job_title(item["title"])):
                             jobs.append({**item, "employer_name": employer, "kind": "company_site_ad",
                                          "valid_through": closes.isoformat() if closes else None, "application_due": deadline,
-                                         "ad_text_excerpt": ad_text[:2500], "career_source_url": url,
+                                          "ad_text_excerpt": ad_text[:3500], "career_source_url": company_listing["source_url"],
                                          "career_link_url": url, "hiring_org_match": True, "active_listing": company_listing})
                             record("verified_adverts")
                             break

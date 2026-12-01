@@ -1,0 +1,787 @@
+{
+  "run_id": "submission-retention-100-final-20261201",
+  "started_at": "2026-12-01T10:21:11.623948Z",
+  "completed_at": "2026-12-01T10:40:55.529602Z",
+  "expected_count": 100,
+  "emitted_envelopes": 100,
+  "profiles_fetched_this_run": 100,
+  "resumed_profiles": 0,
+  "resume_mode": "refresh",
+  "modules": [
+    "registry",
+    "accounting_obligation",
+    "registry_live",
+    "financials",
+    "roles",
+    "group",
+    "locations",
+    "website"
+  ],
+  "source_policy": "official_safe",
+  "registry": {
+    "registry_snapshot_sha256": "90d394deca1e12a3808e4f87fee4ab01a31c23c849f4b44271cad7208d751e12",
+    "registry_rows_scanned": 1165465,
+    "requested": 100,
+    "selected": 100
+  },
+  "operations": {
+    "requests": 1495,
+    "bytes": 91894178,
+    "p50_ms": 21504,
+    "p95_ms": 25406,
+    "third_party_cost_usd": 0.0
+  },
+  "measurements": {
+    "exact_company_precision": null,
+    "wrong_company_publications": null,
+    "evidence_span_validity": null,
+    "crawl_completion": 1.0,
+    "refresh_correctness": null,
+    "false_change_rate": null,
+    "cost_per_company": 0.0,
+    "request_count": 1495,
+    "p50_ms": 21504,
+    "p95_ms": 25406,
+    "per_field_precision_recall_coverage": {
+      "legal_identity": {
+        "company_coverage": 1.0,
+        "precision": null,
+        "recall": null
+      },
+      "company_status": {
+        "company_coverage": 1.0,
+        "precision": null,
+        "recall": null
+      },
+      "registered_business_activity": {
+        "company_coverage": 1.0,
+        "precision": null,
+        "recall": null
+      },
+      "statutory_business_purpose": {
+        "company_coverage": 0.93,
+        "precision": null,
+        "recall": null
+      },
+      "official_website": {
+        "company_coverage": 0.22,
+        "precision": null,
+        "recall": null
+      },
+      "registry_declared_website": {
+        "company_coverage": 0.16,
+        "precision": null,
+        "recall": null
+      },
+      "norwegian_website_presence": {
+        "company_coverage": 0.0,
+        "precision": null,
+        "recall": null
+      },
+      "group_website_company_page": {
+        "company_coverage": 0.0,
+        "precision": null,
+        "recall": null
+      },
+      "registry_website_redirect": {
+        "company_coverage": 0.0,
+        "precision": null,
+        "recall": null
+      },
+      "annual_accounts": {
+        "company_coverage": 0.99,
+        "precision": null,
+        "recall": null
+      },
+      "annual_accounts_status": {
+        "company_coverage": 0.0,
+        "precision": null,
+        "recall": null
+      },
+      "annual_accounts_comparison": {
+        "company_coverage": 0.94,
+        "precision": null,
+        "recall": null
+      },
+      "roles": {
+        "company_coverage": 1.0,
+        "precision": null,
+        "recall": null
+      },
+      "operating_locations": {
+        "company_coverage": 0.8,
+        "precision": null,
+        "recall": null
+      },
+      "registered_subunit_trading_names": {
+        "company_coverage": 0.07,
+        "precision": null,
+        "recall": null
+      },
+      "workforce_source_counts": {
+        "company_coverage": 0.27,
+        "precision": null,
+        "recall": null
+      },
+      "group_membership": {
+        "company_coverage": 0.12,
+        "precision": null,
+        "recall": null
+      },
+      "hiring_status": {
+        "company_coverage": 0.07,
+        "precision": null,
+        "recall": null
+      },
+      "hiring_signal": {
+        "company_coverage": 0.01,
+        "precision": null,
+        "recall": null
+      },
+      "first_party_recruitment_notice": {
+        "company_coverage": 0.03,
+        "precision": null,
+        "recall": null
+      },
+      "accounting_obligation": {
+        "company_coverage": 1.0,
+        "precision": null,
+        "recall": null
+      },
+      "dated_news": {
+        "company_coverage": 0.02,
+        "precision": null,
+        "recall": null
+      },
+      "job_postings": {
+        "company_coverage": 0.01,
+        "precision": null,
+        "recall": null
+      },
+      "construction_approval": {
+        "company_coverage": 0.02,
+        "precision": null,
+        "recall": null
+      },
+      "cleaning_register_status": {
+        "company_coverage": 0.01,
+        "precision": null,
+        "recall": null
+      },
+      "registry_events": {
+        "company_coverage": 1.0,
+        "precision": null,
+        "recall": null
+      }
+    },
+    "registry_website_verification": {
+      "registry_declared": 50,
+      "published_registry_declarations": 16,
+      "attempted": 50,
+      "fetched": 38,
+      "exact_operator_published": 17,
+      "scoped_group_page_published": 0,
+      "conflicting_operator": 0,
+      "blocked": 5,
+      "failed": 7,
+      "unverified": 21,
+      "unattempted": 0
+    },
+    "abstention": {
+      "total": 935,
+      "by_state": {
+        "not_available": 702,
+        "blocked": 178,
+        "ambiguous": 40,
+        "failed": 15
+      },
+      "by_field": {
+        "official_website": 78,
+        "website": 78,
+        "social_profiles": 86,
+        "social_profile": 86,
+        "dated_news": 98,
+        "news": 98,
+        "hiring_status": 93,
+        "job_postings": 99,
+        "jobs": 99,
+        "hiring_signal": 99,
+        "operating_locations": 20,
+        "annual_accounts": 1
+      }
+    }
+  },
+  "budget": {
+    "total_requests": 1495,
+    "max_requests": 2000,
+    "remaining_requests": 505,
+    "protected_request_reserve": 100,
+    "total_cost_usd": 0.0,
+    "max_cost_usd": 0.0,
+    "total_bytes": 91894178,
+    "elapsed_seconds": 1183.9,
+    "p50_ms": 21504,
+    "p95_ms": 25406,
+    "request_attribution": {
+      "by_company": {
+        "984023804": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 313581
+        },
+        "928962733": {
+          "requests": 13,
+          "cost_usd": 0.0,
+          "bytes": 17893
+        },
+        "983178588": {
+          "requests": 12,
+          "cost_usd": 0.0,
+          "bytes": 19314
+        },
+        "910864475": {
+          "requests": 25,
+          "cost_usd": 0.0,
+          "bytes": 3192722
+        },
+        "992088036": {
+          "requests": 20,
+          "cost_usd": 0.0,
+          "bytes": 1786089
+        },
+        "929729803": {
+          "requests": 20,
+          "cost_usd": 0.0,
+          "bytes": 226041
+        },
+        "993363502": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 375174
+        },
+        "991430881": {
+          "requests": 22,
+          "cost_usd": 0.0,
+          "bytes": 53289
+        },
+        "927985969": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 225042
+        },
+        "914282284": {
+          "requests": 10,
+          "cost_usd": 0.0,
+          "bytes": 18810
+        },
+        "914096154": {
+          "requests": 8,
+          "cost_usd": 0.0,
+          "bytes": 13460
+        },
+        "999052584": {
+          "requests": 17,
+          "cost_usd": 0.0,
+          "bytes": 42623
+        },
+        "990637059": {
+          "requests": 20,
+          "cost_usd": 0.0,
+          "bytes": 807171
+        },
+        "917725454": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 992122
+        },
+        "989630954": {
+          "requests": 6,
+          "cost_usd": 0.0,
+          "bytes": 12251
+        },
+        "927363224": {
+          "requests": 7,
+          "cost_usd": 0.0,
+          "bytes": 12559
+        },
+        "989560115": {
+          "requests": 17,
+          "cost_usd": 0.0,
+          "bytes": 1979358
+        },
+        "977199611": {
+          "requests": 18,
+          "cost_usd": 0.0,
+          "bytes": 311101
+        },
+        "919711396": {
+          "requests": 17,
+          "cost_usd": 0.0,
+          "bytes": 128058
+        },
+        "923817573": {
+          "requests": 10,
+          "cost_usd": 0.0,
+          "bytes": 12432
+        },
+        "914780039": {
+          "requests": 12,
+          "cost_usd": 0.0,
+          "bytes": 11578
+        },
+        "998613469": {
+          "requests": 12,
+          "cost_usd": 0.0,
+          "bytes": 15403
+        },
+        "985410461": {
+          "requests": 18,
+          "cost_usd": 0.0,
+          "bytes": 1656816
+        },
+        "929422929": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 5308559
+        },
+        "997808266": {
+          "requests": 16,
+          "cost_usd": 0.0,
+          "bytes": 353310
+        },
+        "991995684": {
+          "requests": 16,
+          "cost_usd": 0.0,
+          "bytes": 1299980
+        },
+        "976081242": {
+          "requests": 21,
+          "cost_usd": 0.0,
+          "bytes": 262730
+        },
+        "921964900": {
+          "requests": 10,
+          "cost_usd": 0.0,
+          "bytes": 18774
+        },
+        "981662245": {
+          "requests": 22,
+          "cost_usd": 0.0,
+          "bytes": 1193442
+        },
+        "979914733": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 720871
+        },
+        "989196383": {
+          "requests": 6,
+          "cost_usd": 0.0,
+          "bytes": 9130
+        },
+        "820035712": {
+          "requests": 17,
+          "cost_usd": 0.0,
+          "bytes": 1766711
+        },
+        "925705497": {
+          "requests": 9,
+          "cost_usd": 0.0,
+          "bytes": 8141
+        },
+        "912823970": {
+          "requests": 6,
+          "cost_usd": 0.0,
+          "bytes": 11006
+        },
+        "931125761": {
+          "requests": 15,
+          "cost_usd": 0.0,
+          "bytes": 88398
+        },
+        "987310677": {
+          "requests": 10,
+          "cost_usd": 0.0,
+          "bytes": 11498
+        },
+        "998204267": {
+          "requests": 12,
+          "cost_usd": 0.0,
+          "bytes": 11033
+        },
+        "882044742": {
+          "requests": 12,
+          "cost_usd": 0.0,
+          "bytes": 7873
+        },
+        "967980048": {
+          "requests": 21,
+          "cost_usd": 0.0,
+          "bytes": 1472702
+        },
+        "950315091": {
+          "requests": 6,
+          "cost_usd": 0.0,
+          "bytes": 11425
+        },
+        "833352652": {
+          "requests": 10,
+          "cost_usd": 0.0,
+          "bytes": 8072
+        },
+        "990309477": {
+          "requests": 10,
+          "cost_usd": 0.0,
+          "bytes": 10878
+        },
+        "981375793": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 11938
+        },
+        "919559381": {
+          "requests": 18,
+          "cost_usd": 0.0,
+          "bytes": 4539969
+        },
+        "989083155": {
+          "requests": 8,
+          "cost_usd": 0.0,
+          "bytes": 9200
+        },
+        "984756712": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 529090
+        },
+        "912673227": {
+          "requests": 6,
+          "cost_usd": 0.0,
+          "bytes": 9116
+        },
+        "987794976": {
+          "requests": 8,
+          "cost_usd": 0.0,
+          "bytes": 11335
+        },
+        "918744150": {
+          "requests": 18,
+          "cost_usd": 0.0,
+          "bytes": 1644708
+        },
+        "932100878": {
+          "requests": 16,
+          "cost_usd": 0.0,
+          "bytes": 14774
+        },
+        "921650183": {
+          "requests": 15,
+          "cost_usd": 0.0,
+          "bytes": 17109
+        },
+        "927234939": {
+          "requests": 18,
+          "cost_usd": 0.0,
+          "bytes": 562592
+        },
+        "928719278": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 324780
+        },
+        "921686579": {
+          "requests": 9,
+          "cost_usd": 0.0,
+          "bytes": 8294
+        },
+        "992860847": {
+          "requests": 15,
+          "cost_usd": 0.0,
+          "bytes": 409701
+        },
+        "920767109": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 474890
+        },
+        "959617929": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 695995
+        },
+        "912167143": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 840433
+        },
+        "991692800": {
+          "requests": 28,
+          "cost_usd": 0.0,
+          "bytes": 1400612
+        },
+        "922532192": {
+          "requests": 11,
+          "cost_usd": 0.0,
+          "bytes": 9226
+        },
+        "945897325": {
+          "requests": 13,
+          "cost_usd": 0.0,
+          "bytes": 180463
+        },
+        "983834973": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 1766820
+        },
+        "921592043": {
+          "requests": 16,
+          "cost_usd": 0.0,
+          "bytes": 1494294
+        },
+        "992614390": {
+          "requests": 22,
+          "cost_usd": 0.0,
+          "bytes": 1924461
+        },
+        "997110366": {
+          "requests": 6,
+          "cost_usd": 0.0,
+          "bytes": 8623
+        },
+        "998040604": {
+          "requests": 16,
+          "cost_usd": 0.0,
+          "bytes": 10596
+        },
+        "927934744": {
+          "requests": 16,
+          "cost_usd": 0.0,
+          "bytes": 12190
+        },
+        "929546733": {
+          "requests": 9,
+          "cost_usd": 0.0,
+          "bytes": 12330
+        },
+        "887066922": {
+          "requests": 15,
+          "cost_usd": 0.0,
+          "bytes": 126852
+        },
+        "976867866": {
+          "requests": 14,
+          "cost_usd": 0.0,
+          "bytes": 2845329
+        },
+        "933330389": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 4794226
+        },
+        "986295275": {
+          "requests": 10,
+          "cost_usd": 0.0,
+          "bytes": 9809
+        },
+        "926161636": {
+          "requests": 11,
+          "cost_usd": 0.0,
+          "bytes": 8763
+        },
+        "925348783": {
+          "requests": 17,
+          "cost_usd": 0.0,
+          "bytes": 552319
+        },
+        "984696914": {
+          "requests": 6,
+          "cost_usd": 0.0,
+          "bytes": 11296
+        },
+        "981322916": {
+          "requests": 21,
+          "cost_usd": 0.0,
+          "bytes": 409897
+        },
+        "980363554": {
+          "requests": 8,
+          "cost_usd": 0.0,
+          "bytes": 10234
+        },
+        "912192091": {
+          "requests": 17,
+          "cost_usd": 0.0,
+          "bytes": 2432616
+        },
+        "917093628": {
+          "requests": 15,
+          "cost_usd": 0.0,
+          "bytes": 1906871
+        },
+        "980855562": {
+          "requests": 22,
+          "cost_usd": 0.0,
+          "bytes": 611242
+        },
+        "912323668": {
+          "requests": 11,
+          "cost_usd": 0.0,
+          "bytes": 10499
+        },
+        "926090348": {
+          "requests": 12,
+          "cost_usd": 0.0,
+          "bytes": 10667
+        },
+        "992445351": {
+          "requests": 9,
+          "cost_usd": 0.0,
+          "bytes": 9504
+        },
+        "989116444": {
+          "requests": 7,
+          "cost_usd": 0.0,
+          "bytes": 10499
+        },
+        "922567433": {
+          "requests": 21,
+          "cost_usd": 0.0,
+          "bytes": 1119239
+        },
+        "935868386": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 5409953
+        },
+        "928568008": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 678770
+        },
+        "980372898": {
+          "requests": 15,
+          "cost_usd": 0.0,
+          "bytes": 108118
+        },
+        "928026469": {
+          "requests": 15,
+          "cost_usd": 0.0,
+          "bytes": 225082
+        },
+        "934504283": {
+          "requests": 6,
+          "cost_usd": 0.0,
+          "bytes": 8149
+        },
+        "933790916": {
+          "requests": 21,
+          "cost_usd": 0.0,
+          "bytes": 1352384
+        },
+        "970976981": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 385169
+        },
+        "984189346": {
+          "requests": 11,
+          "cost_usd": 0.0,
+          "bytes": 14467
+        },
+        "895470422": {
+          "requests": 19,
+          "cost_usd": 0.0,
+          "bytes": 35704
+        },
+        "916733437": {
+          "requests": 9,
+          "cost_usd": 0.0,
+          "bytes": 9913
+        },
+        "922694788": {
+          "requests": 14,
+          "cost_usd": 0.0,
+          "bytes": 39810
+        },
+        "926641344": {
+          "requests": 10,
+          "cost_usd": 0.0,
+          "bytes": 20341
+        },
+        "921185952": {
+          "requests": 20,
+          "cost_usd": 0.0,
+          "bytes": 3211794
+        },
+        "920295932": {
+          "requests": 24,
+          "cost_usd": 0.0,
+          "bytes": 1178597
+        },
+        "965257551": {
+          "requests": 20,
+          "cost_usd": 0.0,
+          "bytes": 181852
+        }
+      },
+      "shared": {
+        "requests": 1,
+        "cost_usd": 0.0,
+        "bytes": 22433254
+      }
+    }
+  },
+  "external_connectors": {
+    "google_news_rss": false,
+    "news_credibility_engine": true,
+    "linkedin_guest_discovery": false,
+    "google_places_candidate_discovery": false,
+    "youtube_data_api": false,
+    "youtube_linked_channel_api": false,
+    "tavily_keyless_candidate_search": false,
+    "social_discovery": false,
+    "wikidata_website_candidate_discovery": true,
+    "enhetsregisteret_subunits": true,
+    "patentstyret_nipo": false
+  },
+  "connector_diagnostics": {
+    "google_places": {
+      "configured": false,
+      "available": false,
+      "disabled_reason": null
+    },
+    "arbeidstilsynet_cleaning_register": {
+      "state": "matched",
+      "eligible_companies": 1,
+      "records": 1
+    },
+    "tavily_keyless_search": {
+      "configured": false,
+      "publication": "candidate discovery only; destination must pass exact-company verification"
+    },
+    "public_job_boards": {
+      "providers": [
+        "greenhouse",
+        "lever",
+        "ashby"
+      ],
+      "requires": "verified company-site link and exact advert employer"
+    }
+  },
+  "validation": {
+    "passed": true,
+    "checks": {
+      "exact_expected_count": true,
+      "unique_organisation_numbers": true,
+      "all_entity_states_terminal": true,
+      "all_module_states_terminal": true,
+      "zero_silent_drops": true,
+      "semantic_consistency": true
+    },
+    "invalid_states": [],
+    "semantic_issues": []
+  },
+  "wall_clock_seconds": 1187.6,
+  "resource_budget_passed": true
+}

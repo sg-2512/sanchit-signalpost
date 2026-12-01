@@ -33,8 +33,9 @@ FEED_URL = BASE + "/api/v1/feed"
 MAX_FEED_PAGES = 50
 MAX_DETAILS_PER_COMPANY = 8
 MAX_JOBS_PER_COMPANY = 3
-COLD_START_DAYS = 90
+COLD_START_DAYS = 30
 MAX_CACHE_BYTES = 8_000_000
+_PUBLIC_AD_PATH = re.compile(r"/stillinger/stilling/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/?", re.I)
 _lock = threading.Lock()
 _index: dict[str, list[dict[str, Any]]] | None = None
 _token = ""
@@ -228,8 +229,13 @@ def nav_feed_jobs_for_company(
     company_name: str, org_number: str, *, subunits: Any = (), budget: Any,
     allow_experimental_token: bool = False,
     cache_path: Path | None = None,
+    career_links: tuple[str, ...] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
-    """Return currently active jobs and employer homepages for an exact entity."""
+    """Return exact-employer jobs from the feed or from verified career links.
+
+    When career_links is provided, query additional names and individual ads
+    linked by the company. The public search page itself is never fetched.
+    """
     global _index, _token, _state
     registered_token = os.environ.get("SIGNALPOST_NAV_FEED_TOKEN", "").strip()
     if not registered_token and not allow_experimental_token:
@@ -242,7 +248,7 @@ def nav_feed_jobs_for_company(
                     _index, _token, _state = _build_index(budget, registered_token, cache_path if registered_token else None)
             except Exception as exc:
                 _index, _token, _state = {}, "", f"failed:{type(exc).__name__}"
-        index, token, state = _index or {}, _token, _state
+        index, token, state = _index or {}, _token or registered_token, _state
     diagnostics: dict[str, Any] = {"feed_state": state, "cold_start_lookback_days": COLD_START_DAYS,
                                    "candidate_ads": 0, "verified_ads": 0}
     if not token:
@@ -253,7 +259,25 @@ def nav_feed_jobs_for_company(
     names = [company_name, *(str(row.get("name") or "") for row in subunit_rows)]
     candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
-    keys = [*(f"org:{org}" for org in sorted(wanted) if len(org) == 9), *map(_strict_employer_core, names)]
+    base_keys = dict.fromkeys([*(f"org:{org}" for org in sorted(wanted) if len(org) == 9), *map(_strict_employer_core, names)])
+    keys = list(base_keys)
+    if career_links is not None:
+        keys = []
+        for link in career_links[:4]:
+            parsed = urllib.parse.urlsplit(link)
+            if parsed.scheme != "https" or parsed.netloc != "arbeidsplassen.nav.no":
+                continue
+            if match := _PUBLIC_AD_PATH.fullmatch(parsed.path):
+                uuid = match[1].lower()
+                if uuid not in seen:
+                    candidates.append({"uuid": uuid, "url": f"{BASE}/api/v1/feedentry/{uuid}"})
+                    seen.add(uuid)
+            elif parsed.path.rstrip("/") == "/stillinger":
+                query = next(iter(urllib.parse.parse_qs(parsed.query).get("q", [])), "")
+                if 3 <= len(query) <= 80:
+                    key = _strict_employer_core(query)
+                    if key and key not in base_keys:
+                        keys.append(key)
     for key in dict.fromkeys(keys):
         for item in index.get(key, []):
             if item["uuid"] not in seen:

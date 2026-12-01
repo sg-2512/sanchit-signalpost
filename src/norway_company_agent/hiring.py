@@ -159,7 +159,7 @@ def evaluate_company_hiring(
     feed_state = str((profile.get("nav_feed_diagnostics") or {}).get("feed_state") or "not_requested")
     nav_status = {"status": (
         "available" if nav_jobs or feed_state == "complete" else
-        "blocked" if feed_state.startswith("partial") else
+        "blocked" if feed_state.startswith("partial") or feed_state == "registered_token_required" else
         "failed" if feed_state.startswith("failed") else
         "not_applicable" if nav_feed_jobs is not None else
         "blocked" if budget else "not_applicable"

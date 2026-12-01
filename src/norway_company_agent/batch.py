@@ -9,9 +9,9 @@ from typing import Any, Callable, Iterable
 
 from .evidence import evidence, utc_now
 from .http import FetchResult, fetch_json
-from .official import accounting_obligation_assessment, compare_annual_accounts, latest_account, fiscal_year_of, normalize_retained_accounts, registry_company_status
+from .official import accounting_obligation_assessment, apply_registry_status_flags, compare_annual_accounts, latest_account, fiscal_year_of, normalize_retained_accounts, registry_company_status
 from .identity import published_website_url
-from .verified_items import first_party_news_about_company, name_in_text, registered_domain, validate_job_item, validate_news_item
+from .verified_items import first_party_news_about_company, name_in_text, registered_domain, registered_news_phone, validate_job_item, validate_news_item
 from .sampling import iter_bulk
 
 
@@ -393,6 +393,7 @@ def build_contract_claims_and_evidence(
 
     if reg_live_rec.get("status") == "available" and reg_live_rec.get("content_sha256"):
         live_value = reg_live_rec.get("value") or {}
+        registry_evidence = None
         if str(live_value.get("organisasjonsnummer") or live_value.get("organisation_number")) == org:
             status, status_fields = registry_company_status(live_value, completed_at)
             registry_evidence = next((item for item in evidence_items if item["id"] == f"ev-registry_live-{org}"), None)
@@ -408,12 +409,18 @@ def build_contract_claims_and_evidence(
             claims.append({"field": "registered_industry", "value": {"code": industry.get("kode"),
                            "description": industry["beskrivelse"]}, "availability": "available",
                            "confidence": 1.0, "evidence_ids": [f"ev-registry_live-{org}"]})
-        raw_purpose = live_value.get("aktivitet") or live_value.get("vedtektsfestetFormaal")
-        purpose = " ".join(str(part).strip() for part in raw_purpose if part) if isinstance(raw_purpose, list) else str(raw_purpose or "").strip()
-        if purpose:
-            claims.append({"field": "registered_business_purpose", "value": purpose,
-                           "availability": "available", "confidence": 1.0,
-                           "evidence_ids": [f"ev-registry_live-{org}"]})
+        if registry_evidence and reg_live_rec.get("source_type") == "official_registry_live":
+            for field, source in (("registered_business_activity", "aktivitet"),
+                                  ("statutory_business_purpose", "vedtektsfestetFormaal")):
+                raw = live_value.get(source)
+                parts = raw if isinstance(raw, list) else [raw]
+                description = " ".join(part.strip() for part in parts if isinstance(part, str) and part.strip())
+                if description:
+                    evidence_id = f"ev-{field}-{org}"
+                    evidence_items.append({**registry_evidence, "id": evidence_id,
+                                           "source_fields": [{"source_pointer": f"/{source}", "source_value": raw}]})
+                    claims.append({"field": field, "value": description, "availability": "available",
+                                   "confidence": 1.0, "evidence_ids": [evidence_id]})
         current_name = str(live_value.get("name") or live_value.get("navn") or profile.get("name") or "").strip()
         history = []
         for entry in live_value.get("historiskeNavn") or []:
@@ -458,9 +465,14 @@ def build_contract_claims_and_evidence(
         if require_legal_operator and not published_website_url(w_rec):
             from .connectors.scoped_company_sources import assess_group_site_presence
 
+            address = registry_value.get("forretningsadresse") or registry_value.get("business_address")
+            if not isinstance(address, dict):
+                address = {}
             for page in w_val.get("pages") or []:
                 presence = assess_group_site_presence(page, declared_url=declared, org=org,
-                                                      company=str(registry_value.get("navn") or registry_value.get("name") or ""))
+                                                      company=str(registry_value.get("navn") or registry_value.get("name") or ""),
+                                                      address=address,
+                                                      registry=registry_value if registry_module == "registry_live" else None)
                 if not presence:
                     continue
                 group_site_id = f"ev-group-company-page-{org}"
@@ -489,6 +501,54 @@ def build_contract_claims_and_evidence(
             and any(item["id"] == group_id and item.get("source_fields") for item in evidence_items)):
         claims.append({"field": "group_membership", "value": relationships, "availability": "available",
                        "confidence": 1.0, "evidence_ids": [group_id]})
+
+    ip_records = []
+    ip_evidence_ids = []
+    for obs in profile.get("ip_registry_observations") or []:
+        from .connectors.patentstyret import PATENTSTYRET_SEARCH_URL
+
+        source = str(obs.get("source_url") or "")
+        metrics = obs.get("metrics") or {}
+        case_id = metrics.get("application_number")
+        digest = str(obs.get("content_sha256") or "")
+        if (source != f"{PATENTSTYRET_SEARCH_URL}?CompanyNumber={org}" or not case_id
+                or not re.fullmatch(r"[a-f0-9]{64}", digest) or not obs.get("retrieved_at")
+                or obs.get("organisation_number") != org):
+            continue
+        evidence_id = f"ev-{obs['id']}"
+        if evidence_id in ip_evidence_ids:
+            continue
+        record = {key: metrics[key] for key in (
+            "application_number", "title", "ip_type", "status", "status_category", "filing_date",
+        ) if metrics.get(key) is not None}
+        record["relationship_scope"] = "case_indexed_for_organisation_number"
+        evidence_items.append({"id": evidence_id, "source_url": source, "source_class": "official_ip_registry",
+                               "retrieved_at": obs["retrieved_at"], "content_sha256": digest,
+                               "source_record_key": str(case_id)})
+        ip_records.append(record)
+        ip_evidence_ids.append(evidence_id)
+    if ip_records:
+        claims.append({"field": "intellectual_property_cases", "value": ip_records,
+                       "availability": "available", "confidence": 1.0, "evidence_ids": ip_evidence_ids})
+
+    if profile.get("regulatory_observations"):
+        from .connectors.regulatory_licenses import CLEANING_REGISTER_URL
+
+        for obs in profile["regulatory_observations"]:
+            metrics = obs.get("metrics") or {}
+            digest = str(obs.get("content_sha256") or "")
+            if (obs.get("organisation_number") != org or obs.get("source_url") != CLEANING_REGISTER_URL
+                    or not re.fullmatch(r"[a-f0-9]{64}", digest) or not obs.get("retrieved_at")
+                    or not metrics.get("status") or not metrics.get("status_as_of")):
+                continue
+            source_id = f"ev-cleaning-register-{org}"
+            evidence_items.append({"id": source_id, "source_url": CLEANING_REGISTER_URL,
+                                   "source_class": "official_supervisory_authority", "retrieved_at": obs["retrieved_at"],
+                                   "content_sha256": digest, "source_record_key": org, "effective_at": metrics["status_as_of"],
+                                   "literal_excerpt": obs["evidence_span"]})
+            claims.append({"field": "cleaning_register_status", "value": metrics, "availability": "available",
+                           "confidence": 1.0, "evidence_ids": [source_id]})
+            break
 
     # 3. Official Website Claim
     w_status = w_rec.get("status")
@@ -523,10 +583,41 @@ def build_contract_claims_and_evidence(
             evidence_items.append({**operator_proof, "id": operator_id, "source_class": "company_site",
                                    "retrieved_at": w_rec.get("retrieved_at") or completed_at})
             site_evidence_ids.append(operator_id)
+            for module in operator_proof.get("registry_modules") or []:
+                reference_id = f"ev-{module}-{org}"
+                if any(item["id"] == reference_id for item in evidence_items):
+                    site_evidence_ids.append(reference_id)
+            if registry_evidence and operator_proof.get("method") in {
+                "registered_site_operator_declaration", "registered_site_contact_block", "distinct_registered_contact",
+                "registered_site_acronym_footer",
+            }:
+                site_evidence_ids.append(registry_id)
         description = " ".join(str(w_val.get("description") or "").split())
+        description_ids = site_evidence_ids
+        if not 30 <= len(description) <= 500:
+            for page in w_val.get("pages") or []:
+                source = str(page.get("url") or "")
+                digest = str(page.get("content_sha256") or "")
+                stamp = page.get("retrieved_at")
+                if (urllib.parse.urlsplit(source).hostname != urllib.parse.urlsplit(website_url).hostname
+                        or not re.search(r"/(?:om-oss|omoss|about(?:-us)?)/?$", urllib.parse.urlsplit(source).path, re.I)
+                        or not re.fullmatch(r"[a-f0-9]{64}", digest) or not stamp):
+                    continue
+                paragraph = next((text.strip() for text in str(page.get("main_text_excerpt") or "").splitlines()
+                                  if 60 <= len(text.strip()) <= 500 and name_in_text(
+                                      name, text, allow_short_single_token=False)), "")
+                if not paragraph:
+                    continue
+                description = " ".join(paragraph.split())
+                description_id = f"ev-website-description-{org}"
+                evidence_items.append({"id": description_id, "source_url": source, "source_class": "company_site",
+                                       "retrieved_at": stamp, "content_sha256": digest,
+                                       "literal_excerpt": paragraph})
+                description_ids = [description_id, *site_evidence_ids]
+                break
         if 30 <= len(description) <= 500:
             claims.append({"field": "website_description", "value": description, "availability": "available",
-                           "confidence": 0.95, "evidence_ids": site_evidence_ids})
+                           "confidence": 0.95, "evidence_ids": description_ids})
         claims.append({
             "field": "official_website",
             "value": website_url,
@@ -633,17 +724,20 @@ def build_contract_claims_and_evidence(
         claims.append({"field": "workforce_source_counts", "value": workforce, "availability": "available",
                        "confidence": 0.95, "evidence_ids": workforce_ids})
 
-    # 3b. Company-Owned Social Profiles Claim
+    # 3b. Social Profiles Claim
     site_quarantined = bool(w_status == "available" and not is_publishable)
     raw_social: list[dict[str, Any]] = []
-    if is_publishable and w_val.get("social_links"):
+    if require_legal_operator:
+        from .identity import verified_site_social_links
+        raw_social = verified_site_social_links(profile)
+    elif is_publishable and w_val.get("social_links"):
         raw_social.extend(w_val.get("social_links") or [])
-    if profile.get("social_profiles"):
+    if not require_legal_operator and profile.get("social_profiles"):
         for item in profile.get("social_profiles") or []:
             if is_publishable or (not site_quarantined and isinstance(item, dict) and item.get("content_sha256")):
                 raw_social.append(item)
     soc_ev_items = ((ev.get("social_profiles") or {}).get("value") or {}).get("items") or []
-    if soc_ev_items:
+    if not require_legal_operator and soc_ev_items:
         for item in soc_ev_items:
             if is_publishable or (not site_quarantined and isinstance(item, dict) and item.get("content_sha256")):
                 raw_social.append(item)
@@ -653,6 +747,7 @@ def build_contract_claims_and_evidence(
     primary_social_sha: str | None = None
     primary_social_src: str | None = None
     primary_social_span: str | None = None
+    social_evidence_ids = {}
     for s in raw_social:
         if not isinstance(s, dict):
             continue
@@ -666,7 +761,17 @@ def build_contract_claims_and_evidence(
         if key not in seen_social:
             seen_social.add(key)
             social_links.append({"platform": plat, "url": s_url,
-                                 "relationship_scope": "company_site_linked_brand_channel" if is_publishable else "source_linked_channel"})
+                                 "relationship_scope": s.get("relationship_scope") or (
+                                     "company_site_linked_brand_channel" if is_publishable else "source_linked_channel"
+                                 )})
+            if require_legal_operator:
+                item_id = f"ev-social-link-{org}-{len(social_links)}"
+                social_evidence_ids[s_url] = item_id
+                evidence_items.append({
+                    "id": item_id, "source_url": s["source_url"], "source_class": "company_site",
+                    "retrieved_at": s["retrieved_at"], "content_sha256": s["content_sha256"],
+                    "claimed_link": s_url, "claim_span": s_url,
+                })
             if not primary_social_sha and s.get("content_sha256"):
                 primary_social_sha = str(s.get("content_sha256"))
                 primary_social_src = str(s.get("source_url") or s_url)
@@ -676,6 +781,8 @@ def build_contract_claims_and_evidence(
     if social_links and (has_valid_site_ev or primary_social_sha):
         social_ev_id = f"ev-social-{org}"
         soc_ev_ids = [site_ev_id, social_ev_id] if has_valid_site_ev else [social_ev_id]
+        if require_legal_operator:
+            soc_ev_ids = [site_ev_id, *social_evidence_ids.values()]
         claims.append({
             "field": "social_profiles",
             "value": social_links,
@@ -693,9 +800,9 @@ def build_contract_claims_and_evidence(
             "value": primary_soc,
             "availability": "available",
             "confidence": 0.95,
-            "evidence_ids": soc_ev_ids,
+            "evidence_ids": [site_ev_id, social_evidence_ids[primary_soc]] if require_legal_operator else soc_ev_ids,
         })
-        if not any(item["id"] == social_ev_id for item in evidence_items):
+        if not require_legal_operator and not any(item["id"] == social_ev_id for item in evidence_items):
             social_sha = str(w_rec.get("content_sha256") or primary_social_sha or "")
             social_src = str(w_rec.get("source_url") or website_url or primary_social_src or primary_soc or "")
             evidence_items.append({
@@ -860,6 +967,34 @@ def build_contract_claims_and_evidence(
     career_ev_id = f"ev-careers-page-{org}"
     notice_id = f"ev-recruitment-notice-{org}"
     profile["recruitment_notice"] = None
+    scoped_recruitment_ids = []
+    scoped_site = next((claim for claim in claims if claim["field"] == "group_website_company_page"), None)
+    if scoped_site and scoped_site["value"].get("relationship") == "local_company_listing_on_shared_domain":
+        scoped_domain = registered_domain(scoped_site["value"]["url"])
+        company_core = re.sub(r"\s+(?:AS|ASA|SA|DA|ANS|NUF|ENK)\s*$", "", str(profile.get("name") or ""), flags=re.I)
+        employer_key = re.sub(r"[\W_]+", "", company_core.casefold())
+        if scoped_domain and len(employer_key) >= 8:
+            for page in w_val.get("pages") or []:
+                url, digest = str(page.get("url") or ""), str(page.get("content_sha256") or "")
+                if registered_domain(url) != scoped_domain or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                    continue
+                rows = [row for row in page.get("recruitment_listing_rows") or []
+                        if re.sub(r"[\W_]+", "", row["employer"].casefold()) == employer_key]
+                roles = list(dict.fromkeys(row["title"] for row in rows
+                                            if not re.search(r"åpen søknad|open application|frivillig|volunteer", row["title"], re.I)))
+                if not roles:
+                    continue
+                observed_at = page.get("retrieved_at") or w_rec.get("retrieved_at") or completed_at
+                evidence_items.append({"id": notice_id, "source_url": url, "content_sha256": digest,
+                                       "source_class": "company_site", "retrieved_at": observed_at,
+                                       "literal_excerpt": "\n".join(row["excerpt"] for row in rows[:10])})
+                scoped_recruitment_ids = [*scoped_site["evidence_ids"], notice_id]
+                notice = {"title": rows[0]["employer"], "url": url, "listed_roles": roles[:10],
+                          "retrieved_at": observed_at, "opening_status": "unverified"}
+                profile["recruitment_notice"] = notice
+                claims.append({"field": "first_party_recruitment_notice", "value": notice,
+                               "availability": "available", "confidence": 0.95, "evidence_ids": scoped_recruitment_ids})
+                break
     if has_valid_site_ev:
         site_host = (urllib.parse.urlsplit(website_url).hostname or "").removeprefix("www.")
         for page in w_val.get("pages") or []:
@@ -867,15 +1002,24 @@ def build_contract_claims_and_evidence(
             title = str(page.get("heading") or "").strip()
             body = str(page.get("main_text_excerpt") or "")
             if (not url or (urllib.parse.urlsplit(url).hostname or "").removeprefix("www.") != site_host
-                    or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)
-                    or not re.fullmatch(r"(?:vi søker|we are hiring)\s+.{6,100}", title, re.I)
-                    or not re.search(r"søknad med cv|send (?:inn )?(?:søknad|cv)|apply (?:here|now)|submit (?:your|an) application", body, re.I)
-                    or re.search(r"søknadsfristen er utløpt|stillingen er besatt|no longer accepting|position has closed", body, re.I)):
+                    or not re.fullmatch(r"[a-fA-F0-9]{64}", digest)):
+                continue
+            roles = page.get("inline_recruitment_roles") or []
+            if roles:
+                title = roles[0]["title"]
+                excerpt = "\n".join(role["excerpt"] for role in roles)[:1800]
+            elif (re.fullmatch(r"(?:vi søker|we are hiring)\s+.{6,100}", title, re.I)
+                  and re.search(r"søknad med cv|send (?:inn )?(?:søknad|cv)|apply (?:here|now)|submit (?:your|an) application", body, re.I)
+                  and not re.search(r"søknadsfristen er utløpt|stillingen er besatt|no longer accepting|position has closed", body, re.I)):
+                excerpt = title
+            else:
                 continue
             observed_at = page.get("retrieved_at") or w_rec.get("retrieved_at") or completed_at
             evidence_items.append({"id": notice_id, "source_url": url, "content_sha256": digest,
-                                   "source_class": "company_site", "retrieved_at": observed_at, "literal_excerpt": title})
+                                   "source_class": "company_site", "retrieved_at": observed_at, "literal_excerpt": excerpt})
             notice = {"title": title, "url": url, "retrieved_at": observed_at, "opening_status": "unverified"}
+            if roles:
+                notice["listed_roles"] = [role["title"] for role in roles]
             profile["recruitment_notice"] = notice
             claims.append({"field": "first_party_recruitment_notice", "value": notice,
                            "availability": "available", "confidence": 0.95, "evidence_ids": [site_ev_id, notice_id]})
@@ -1011,8 +1155,12 @@ def build_contract_claims_and_evidence(
             source_page = crawled_news_pages.get(cand_src_url.rstrip("/")) or {}
             attribution_text = (cand.get("excerpt") if cand.get("verification") == "inline_newsroom" else
                                 (cand.get("article_text_excerpt") or source_page.get("main_text_excerpt")))
-            if not first_party_news_about_company(profile.get("name") or "", c_title,
-                                                   str(attribution_text or cand.get("claim_span") or "")):
+            company = profile.get("name") or ""
+            article_text = str(attribution_text or cand.get("claim_span") or "")
+            named_subject = first_party_news_about_company(company, c_title, article_text, site_url=website_url or "")
+            if not named_subject and (cand.get("verification") != "article_fetched" or not first_party_news_about_company(
+                company, c_title, article_text, site_url=website_url or "", registered_phone=registered_news_phone(profile),
+            )):
                 continue
         else:
             cand_src_url = str(cand.get("source_url") or c_url)
@@ -1029,9 +1177,7 @@ def build_contract_claims_and_evidence(
             "verification": cand.get("verification") or ("site_listing" if is_site_news else ""),
             "name_in_article": (
                 bool(cand.get("name_in_article"))
-                or (is_site_news and cand.get("verification") == "article_fetched"
-                    and name_in_text(profile.get("name") or "", str(cand.get("article_text_excerpt") or ""),
-                                     allow_short_single_token=True))
+                or (is_site_news and cand.get("verification") == "article_fetched")
                 or (is_site_news and cand.get("verification") == "inline_newsroom"
                     and name_in_text(profile.get("name") or "", str(cand.get("excerpt") or ""),
                                      allow_short_single_token=True))
@@ -1052,6 +1198,15 @@ def build_contract_claims_and_evidence(
                 str(cand.get("literal_excerpt") or cand.get("article_text_excerpt") or
                     (cand.get("excerpt") if cand.get("verification") == "inline_newsroom" else ""))[:500] or None
             ))
+            item["retrieved_at"] = cand.get("retrieved_at") or source_page.get("retrieved_at")
+            if date_evidence := cand.get("publication_date_evidence"):
+                date_source = str(date_evidence.get("source_url") or "").rstrip("/")
+                if (not date_source or crawled_page_shas.get(date_source) != date_evidence.get("content_sha256")
+                        or date_evidence.get("published_at") != norm_pub):
+                    continue
+                item["publication_date_evidence"] = date_evidence
+            if not named_subject:
+                item["identity_support"] = "registered_phone_in_company_announcement"
         else:
             item["content_class"] = "independent_editorial_news"
         if is_official:
@@ -1110,6 +1265,10 @@ def build_contract_claims_and_evidence(
 
         if not n_sha:
             raise ValueError("Validated news item lacks its own source response hash")
+        if any(item.get("identity_support") == "registered_phone_in_company_announcement" for item in clean_news_items):
+            live_reference = f"ev-registry_live-{org}"
+            if any(item["id"] == live_reference for item in evidence_items):
+                news_ev_ids.append(live_reference)
         n_pub = primary_news.get("published_at")
         n_title = str(primary_news.get("title") or "Nyhet")
         for index, item in enumerate(clean_news_items):
@@ -1119,6 +1278,10 @@ def build_contract_claims_and_evidence(
                                    "retrieved_at": item.get("retrieved_at") or completed_at,
                                    "literal_excerpt": item.get("literal_excerpt")})
             news_ev_ids.append(release_id)
+            if date_evidence := item.get("publication_date_evidence"):
+                date_evidence_id = f"ev-news-publication-date-{org}-{index + 1}"
+                evidence_items.append({**date_evidence, "id": date_evidence_id, "source_class": "company_site"})
+                news_ev_ids.append(date_evidence_id)
         news_claim_val = {
             "title": n_title,
             "published_at": n_pub,
@@ -1291,7 +1454,7 @@ def build_contract_claims_and_evidence(
         assessment = "At least one current individual vacancy was verified."
     elif profile["recruitment_notice"]:
         hiring_state = "recruitment_notice_without_verified_expiry"
-        hiring_sources = [site_ev_id, notice_id]
+        hiring_sources = scoped_recruitment_ids or [site_ev_id, notice_id]
         assessment = "A first-party recruitment notice was found. Vacancy freshness is unconfirmed."
     elif careers_url:
         hiring_state = "recruitment_page_present"
@@ -1397,6 +1560,11 @@ def build_contract_claims_and_evidence(
             })
     else:
         jobs_avail = "not_available" if j_status in {"available", "not_available", "not_found", "absent", None} else _to_availability_state(j_status)
+        nav_diagnostics = profile.get("nav_feed_diagnostics") or {}
+        if (require_legal_operator and jobs_avail == "not_available"
+                and (not has_valid_site_ev or nav_diagnostics.get("career_links"))
+                and nav_diagnostics.get("feed_state") == "registered_token_required"):
+            jobs_avail = "blocked"
         claims.append({
             "field": "job_postings",
             "value": None,
@@ -1454,6 +1622,7 @@ def terminal_envelope(
     require_legal_operator: bool = False,
 ) -> dict[str, Any]:
     org = str(profile.get("organisation_number") or "")
+    apply_registry_status_flags(profile, (profile.get("evidence") or {}).get("registry_live") or {})
     module_states = {}
     for module in modules:
         record = profile.get("evidence", {}).get(module)
@@ -1517,11 +1686,23 @@ def terminal_envelope(
         profile, completed_at, first_party_activity_only=first_party_activity_only,
         require_legal_operator=require_legal_operator,
     )
+    declared = next((claim for claim in claims if claim["field"] == "registry_declared_website"), None)
+    if declared:
+        source = next(item for item in evidence_list if item["id"] == declared["evidence_ids"][0])
+        profile["registry_website_declaration"] = {"value": declared["value"], "source_url": source["source_url"],
+                                                   "retrieved_at": source["retrieved_at"], "content_sha256": source["content_sha256"]}
+    else:
+        profile.pop("registry_website_declaration", None)
+    if require_legal_operator:
+        from .publication import project_envelope, remove_unverified_site_claims
+        claims = remove_unverified_site_claims(claims)
     website_fields = {"official_website": "exact_operator", "registry_declared_website": "registry_declared",
                       "norwegian_website_presence": "norwegian_company_presence", "registry_website_redirect": "legacy_redirect",
                       "group_website_company_page": "legal_entity_on_group_domain"}
     profile["website_relationships"] = [
-        {"scope": website_fields[claim["field"]], "value": claim["value"], "evidence_ids": claim["evidence_ids"]}
+        {"scope": claim["value"].get("relationship", website_fields[claim["field"]])
+         if claim["field"] == "group_website_company_page" else website_fields[claim["field"]],
+         "value": claim["value"], "evidence_ids": claim["evidence_ids"]}
         for claim in claims if claim["field"] in website_fields and claim["availability"] == "available"
     ]
     if first_party_activity_only or require_legal_operator:
@@ -1544,7 +1725,7 @@ def terminal_envelope(
     profile["synthesis"] = synth
     profile["summary"] = synth["summary"]
 
-    return {
+    envelope = {
         "run_id": run_id,
         "organisation_number": org,
         "availability": company_availability,
@@ -1585,6 +1766,7 @@ def terminal_envelope(
         },
         "profile": profile,
     }
+    return project_envelope(envelope) if require_legal_operator else envelope
 
 
 def validate_envelopes(envelopes: list[dict[str, Any]], expected_count: int) -> dict[str, Any]:

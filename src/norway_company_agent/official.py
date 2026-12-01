@@ -552,14 +552,28 @@ def normalize_entity(body: Any) -> dict[str, Any]:
     }
 
 
+def apply_registry_status_flags(profile: dict[str, Any], record: dict[str, Any]) -> None:
+    """Update snapshot flags using the exact entity's live boolean fields."""
+    body = record.get("value") or {}
+    org = str(profile.get("organisation_number") or "")
+    if (not org or not isinstance(body, dict) or record.get("status") != "available"
+            or record.get("source_type") != "official_registry_live"
+            or str(body.get("organisasjonsnummer") or body.get("organisation_number") or "") != org):
+        return
+    for field, source in (("bankrupt", "konkurs"), ("liquidating", "underAvvikling")):
+        if isinstance(body.get(source), bool):
+            profile[field] = body[source]
+
+
 def _classified(field: str, source_type: str, result: FetchResult, value: Any = None) -> dict[str, Any]:
     if result.status == 200:
         from .evidence import capture_source_fields
 
         record = evidence(field, "available", source_type, result.url, value=value, content_sha256=result.content_sha256, retrieved_at=result.retrieved_at, effective_at=result.effective_at, http_status=result.status)
         paths = {
-            "registry_live": ("/organisasjonsnummer", "/navn", "/organisasjonsform/kode", "/forretningsadresse",
-                              "/antallAnsatte", "/hjemmeside", "/sisteInnsendteAarsregnskap", "/naeringskode1", "/stiftelsesdato",
+            "registry_live": ("/organisasjonsnummer", "/navn", "/organisasjonsform/kode", "/forretningsadresse", "/postadresse",
+                              "/antallAnsatte", "/hjemmeside", "/epostadresse", "/telefon", "/mobil",
+                              "/sisteInnsendteAarsregnskap", "/naeringskode1", "/stiftelsesdato",
                               "/registreringsdatoEnhetsregisteret", "/registreringsdatoForetaksregisteret"),
         }.get(field, ())
         if field == "group" and isinstance(value, dict) and value.get("source_fields"):
@@ -631,8 +645,9 @@ def fetch_official_modules(org: str, modules: set[str], fetcher: Callable[[str],
             # Record that we successfully fetched financial data
             if module == "financials" and isinstance(normalized, dict) and normalized.get("records"):
                 latest_fy = fiscal_year_of(normalized["records"][0])
-                if latest_fy and "registry_live" in records:
-                    records["registry_live"].setdefault("value", {})["latest_financial_year"] = latest_fy
+                registry_value = records.get("registry_live", {}).get("value")
+                if latest_fy and isinstance(registry_value, dict):
+                    registry_value["latest_financial_year"] = latest_fy
         else:
             # HTTP 503 or network failure: fallback to statutory filing from registry_live if available
             # An unavailable endpoint is not evidence that the company has no

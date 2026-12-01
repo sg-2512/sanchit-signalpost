@@ -2,9 +2,9 @@
 
 This document is the current submission checklist for this repository. It replaces historical proxy scores, archive run reports, and commit hashes; none of those establish Builderr qualification.
 
-## What Builderr currently requires
+## Revision status and submission details
 
-Submit to `submit@builderr.ai`:
+Builderr lists the entry and revision window as closed. The published final round evaluated versions submitted by 22 November 2026 on a 500-company batch. If Builderr accepts a rerun request, send the following to `submit@builderr.ai`. [Challenge and final results](https://builderr.ai/challenges/signalpost)
 
 - the public repository URL and the exact frozen commit hash;
 - one command that accepts the organisation-number JSONL supplied by Builderr;
@@ -12,13 +12,13 @@ Submit to `submit@builderr.ai`:
 - declared models, APIs, source rights, licences, and expected cost per official run;
 - an agent name and contact for results.
 
-Builderr supplies the fresh official company batch after the cutoff. It is currently 1,000 companies and may grow. Do not submit precomputed company profiles or a self-scored local proxy as an official result.
+Builderr supplies the company batch for each official run and asks for a local 100-company smoke report.
 
-The official score uses 50 points for recall and coverage, 30 for precision and evidence, 12 for synthesis, and 8 for UX. Qualification requires at least 65/100 overall and 95% precision on Builderr's own verified run. A material wrong-company publication, fabricated financial value, missing result, timeout, unsafe source handling, or unreproducible evaluator command can invalidate a run.
+The official score uses 50 points for recall and coverage, 30 for precision and evidence, 12 for synthesis, and 8 for UX. Qualification requires at least 65/100 overall, 50% recall and 95% precision on Builderr's verified run. A material wrong-company publication, fabricated financial value, missing result, timeout, unsafe source handling, or unreproducible evaluator command can invalidate a run.
 
 ## Reproducible commands
 
-The [100-company smoke report](submission/smoke-report.json) records this revision replaying the saved source responses from a live 100-company run. The replay returned one valid envelope per input, with evidence links for all 1,421 available claims. The report also records the live collection's request count, runtime and estimated API cost under its earlier commit. The [smoke-test input](submission/smoke-input.jsonl) contains the organisation numbers used in both checks.
+The December 1 live validation returned 100 valid envelopes in each batch, with evidence links on all 2,914 available claims. The [verification summary](submission/2026-12-01-verification.json) links both batch reports, records the sampling method and compares the careers pilot with the full run. The [unseen 100-company input](submission/2026-12-01-unseen-100-input.jsonl) reproduces the smoke cohort. The [previous smoke report](submission/smoke-report.json) preserves the earlier replay results.
 
 The [earlier connector validation](submission/revision-validation.json) records a separate live test that exercised all three optional APIs and identifies the commit tested.
 
@@ -44,7 +44,7 @@ Run the required local smoke test:
 
 ```bash
 uv run --locked python run_agent.py \
-  --input submission/smoke-input.jsonl \
+  --input submission/2026-12-01-unseen-100-input.jsonl \
   --bulk brreg-enheter.csv \
   --output-dir out/submission-100 \
   --expected-count 100 \
@@ -56,7 +56,7 @@ uv run --locked python run_agent.py \
   --max-cost 0
 
 uv run --locked python scripts/validate_submission_ready.py \
-  --input submission/smoke-input.jsonl \
+  --input submission/2026-12-01-unseen-100-input.jsonl \
   --output-dir out/submission-100 \
   --output out/submission-100/submission-readiness.json
 ```

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from ..evidence import utc_now
@@ -54,12 +55,140 @@ def assess_norwegian_presence(page: dict, *, org: str, company: str) -> dict | N
     return {"status": "ambiguous", "source_url": page["url"], "note": "Exact local legal name and number not captured together"}
 
 
-def assess_group_site_presence(page: dict, *, declared_url: str, org: str, company: str) -> dict | None:
-    """Recognize an entity listed on its registry-declared group's site."""
+def _registered_address_pattern(address: Mapping) -> re.Pattern | None:
+    lines = address.get("adresse")
+    post = str(address.get("postnummer") or "")
+    if not isinstance(lines, list) or not lines or not re.fullmatch(r"\d{4}", post):
+        return None
+    street = unicodedata.normalize("NFKC", str(lines[0]))
+    street_tokens = re.findall(r"[^\W_]+", street)
+    if not any(token.isdigit() for token in street_tokens):
+        return None
+    street_patterns = [
+        re.sub(r"(?:slien|slia)$", r"(?:slien|slia)",
+               re.sub(r"(?:veien|vegen)$", r"(?:veien|vegen)", re.escape(token), flags=re.I), flags=re.I)
+        for token in street_tokens
+    ]
+    street_pattern = r"[\W_]+".join(street_patterns)
+    return re.compile(rf"(?<!\w){street_pattern}(?!\w)[\s,;·-]+{post}(?!\d)", re.I)
+
+
+def _scoped_address_excerpt(page: dict, *, company: str, address: Mapping) -> str:
+    """Find a company listing with its full registered street and postcode."""
+    parts = urlsplit(page["url"]).path.strip("/").split("/")
+    address_pattern = _registered_address_pattern(address)
+    if not parts[0] or address_pattern is None:
+        return ""
+    forms = r"(?:AS|ASA|SA|DA|ANS|NUF|ENK|LTD|AB)"
+    trading_name = re.sub(rf"\s+{forms}\s*$", "", company, flags=re.I)
+    if trading_name == company:
+        return ""
+
+    def compact(text: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", text.casefold()))
+
+    name_words = re.findall(r"[^\W_]+", trading_name)
+    labels = " ".join(str(page.get(key) or "") for key in ("title", "heading"))
+    slug = compact(parts[-1])
+    transliterated = trading_name.casefold().translate(str.maketrans({"å": "aa", "ø": "oe", "æ": "ae"}))
+    # A trading name requires a dedicated page. A locality-only URL also
+    # requires that locality in the page heading or title.
+    dedicated = bool(len(name_words) >= 2 and slug and (
+        slug in {compact(trading_name), compact(transliterated)}
+        or (len(slug) >= 4 and slug == compact(name_words[-1]) and slug in compact(labels))
+    ))
+    merged_brand = "".join(name_words[:-1]) + " " + name_words[-1] if len(name_words) > 2 else trading_name
+
+    def trading_match(text: str) -> re.Match | None:
+        return _company_name_match(trading_name, text) or _company_name_match(merged_brand, text)
+
+    def between_name_and_street(text: str) -> bool:
+        return bool(re.fullmatch(r"[\s:;,.–—-]*(?:(?:besøksadresse|adresse|address)\s*:?\s*)?", text, re.I))
+
+    for raw in (page.get("main_text_excerpt"), page.get("visible_text_excerpt")):
+        text = unicodedata.normalize("NFKC", str(raw or ""))
+        for found in address_pattern.finditer(text):
+            preceding = text[max(0, found.start() - 120):found.start()]
+            legal_match = _company_name_match(company, preceding)
+            name_match = legal_match or (trading_match(preceding) if dedicated else None)
+            if name_match and between_name_and_street(preceding[name_match.end():]):
+                return preceding[name_match.start():] + found[0]
+            if dedicated and not re.search(rf"\b{forms}\b", preceding):
+                following = text[found.end():found.end() + 180]
+                if match := trading_match(following):
+                    return found[0] + following[:match.end()]
+    return ""
+
+
+def _registered_listing_excerpt(page: dict, *, declared: str, address: Mapping, registry: Mapping) -> str:
+    """Corroborate an exact registry-listed listing URL using its business contacts."""
+    declared_url = urlsplit(declared)
+    page_url = urlsplit(page["url"])
+    if (not declared_url.path.strip("/") or declared_url.path.rstrip("/") != page_url.path.rstrip("/")
+            or declared_url.query != page_url.query or declared_url.hostname != page_url.hostname):
+        return ""
+    email = str(registry.get("epostadresse") or "").strip()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return ""
+    phones = [re.sub(r"\D", "", str(registry.get(key) or "")) for key in ("telefon", "mobil")]
+    phones = [phone[-8:] for phone in phones if len(phone) == 8 or re.fullmatch(r"(?:00)?47\d{8}", phone)]
+    pattern = _registered_address_pattern(address)
+    if not phones or not pattern:
+        return ""
+    text = unicodedata.normalize("NFKC", str(page.get("visible_text_excerpt") or ""))
+    for address_match in pattern.finditer(text):
+        block = text[max(0, address_match.start() - 240):address_match.end() + 120]
+        email_match = re.search(rf"(?<![\w.+-]){re.escape(email)}(?![\w+-]|\.[\w-])", block, re.I)
+        phone_match = next((match for phone in phones if (match := re.search(
+            r"(?<!\d)" + r"[\s.\-]*".join(phone) + r"(?!\d)", block,
+        ))), None)
+        if email_match and phone_match:
+            return f"{phone_match[0]} … {email_match[0]} … {address_match[0]}"
+    return ""
+
+
+def _registered_branch_phone_excerpt(page: dict, *, company: str, registry: Mapping) -> str:
+    """Corroborate a local company page with the branch name and registered phone."""
+    from urllib.parse import unquote
+
+    def tokens(text: str) -> list[str]:
+        return re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text.casefold()))
+
+    name_words = tokens(company)
+    if name_words and name_words[-1] in {"as", "asa", "sa", "ans", "da", "enk", "nuf"}:
+        name_words.pop()
+    if len(name_words) < 2 or len(name_words[-1]) < 5:
+        return ""
+    locality = name_words[-1]
+    leaf = unquote(urlsplit(page["url"]).path.strip("/").rsplit("/", 1)[-1])
+    if locality not in tokens(leaf) or locality not in tokens(str(page.get("heading") or page.get("title") or "")):
+        return ""
+    if len("".join(name_words[:-1])) < 5:
+        return ""
+    text = unicodedata.normalize("NFKC", str(page.get("visible_text_excerpt") or ""))
+    brand_pattern = r"(?<!\w)" + r"[\s'’\-]*".join(map(re.escape, name_words[:-1])) + r"(?!\w)"
+    named = re.search(rf"{brand_pattern}(?:[\W_]+\w+){{0,2}}[\W_]+{re.escape(locality)}(?!\w)", text, re.I)
+    if not named:
+        return ""
+    for field in ("telefon", "mobil"):
+        phone = re.sub(r"\D", "", str(registry.get(field) or ""))
+        if len(phone) != 8 and not re.fullmatch(r"(?:00)?47\d{8}", phone):
+            continue
+        if match := re.search(r"(?<!\d)" + r"[\s.\-]*".join(phone[-8:]) + r"(?!\d)", text):
+            return f"{named[0]} … {match[0]}"
+    return ""
+
+
+def assess_group_site_presence(
+    page: dict, *, declared_url: str, org: str, company: str, address: Mapping | None = None,
+    registry: Mapping | None = None,
+) -> dict | None:
+    """Recognize an exact legal entity on a page of its declared domain."""
     url = str(page.get("url") or "")
     digest = str(page.get("content_sha256") or "")
     try:
-        declared_domain = registered_domain(normalize_homepage(declared_url))
+        declared = normalize_homepage(declared_url)
+        declared_domain = registered_domain(declared)
     except (ValueError, TypeError):
         return None
     if (not declared_domain or not url.startswith("https://") or registered_domain(url) != declared_domain
@@ -78,6 +207,35 @@ def assess_group_site_presence(page: dict, *, declared_url: str, org: str, compa
                     "source_class": "company_site", "retrieved_at": page.get("retrieved_at"),
                     "literal_excerpt": entry[name.start():name.end() + number.end()],
                     "value": {"url": url, "relationship": "legal_entity_on_group_domain", "organisation_number": org}}
+    # A shared-domain billing section can identify several separate entities.
+    # Match the short name attached to the exact number, not the first number in the block.
+    short_name = re.sub(r"\s+(?:AS|ASA|SA|AB|LTD|NUF)$", "", company, flags=re.I).strip()
+    if registry and str(registry.get("organisation_number") or registry.get("organisasjonsnummer")) == org and short_name != company:
+        words = re.findall(r"[^\W_]+", short_name)
+        if len(words) >= 2:
+            short_pattern = r"[\W_]+".join(map(re.escape, words))
+            digits = r"[\s.\-]*".join(org)
+            for heading in re.finditer(r"\b(?:fakturaadresser?|fakturainformasjon|billing address|invoicing details)\b", text, re.I):
+                block = text[heading.end():heading.end() + 300]
+                number = re.search(rf"\b(?:org\.?\s*(?:nr\.?|nummer)|organisasjonsnummer)\s*{short_pattern}\s*[:.]?\s*{digits}(?!\d)", block, re.I)
+                other_number = re.search(r"\b(?:org\.?\s*(?:nr\.?|nummer)|organisasjonsnummer)\s+[^\d]{1,38}(?:\d[\s.\-]*){8}\d", block[:number.start()], re.I) if number else None
+                if number and other_number and _company_name_match(company, block[:number.end()]):
+                    return {"status": "available", "source_url": url, "content_sha256": digest,
+                            "source_class": "company_site", "retrieved_at": page.get("retrieved_at"),
+                            "shared_billing": True,
+                            "literal_excerpt": block[:number.end()].strip(),
+                            "value": {"url": url, "relationship": "legal_entity_on_group_domain", "organisation_number": org}}
+    excerpt = _scoped_address_excerpt(page, company=company, address=address or {})
+    registry_org = str((registry or {}).get("organisation_number") or (registry or {}).get("organisasjonsnummer") or "")
+    if not excerpt and registry and declared and registry_org == org:
+        excerpt = (_registered_listing_excerpt(page, declared=declared, address=address or {}, registry=registry)
+                   or _registered_branch_phone_excerpt(page, company=company, registry=registry))
+    if excerpt:
+        return {"status": "available", "source_url": url, "content_sha256": digest,
+                "source_class": "company_site", "retrieved_at": page.get("retrieved_at"),
+                "literal_excerpt": excerpt, "value": {
+                    "url": url, "relationship": "local_company_listing_on_shared_domain", "organisation_number": org,
+                }}
     return None
 
 

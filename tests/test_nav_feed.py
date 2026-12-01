@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+from bs4 import BeautifulSoup
 from norway_company_agent.connectors import nav_feed
 from norway_company_agent.source_policy import observation_decision
 from norway_company_agent.verified_items import validate_job_item
+from norway_company_agent.website import extract_website_jobs
 
 
 class _Budget:
@@ -68,6 +70,57 @@ def test_feed_urls_cannot_leave_nav_host() -> None:
     assert nav_feed._nav_url("/api/v1/feedentry/abc", "/api/v1/feedentry/")
     assert nav_feed._nav_url("https://other.example/api/v1/feedentry/abc", "/api/v1/feedentry/") is None
     assert nav_feed._nav_url("/internal", "/api/v1/feedentry/") is None
+
+
+def test_career_search_link_recovers_ad_under_trading_name(monkeypatch) -> None:
+    parent, subunit = "945897325", "972128759"
+    company = "Lovund Tourist A/S"
+    uuid = "3ebd90a6-a541-415f-8655-d95fd5a8ed35"
+    detail_url = f"{nav_feed.BASE}/api/v1/feedentry/{uuid}"
+    markup = '<a href="https://arbeidsplassen.nav.no/stillinger?q=Lovund+Hotell&amp;v=5">Se stillinger</a>'
+    candidates = extract_website_jobs(
+        "https://www.lovund.no/ledige-stillinger", BeautifulSoup(markup, "html.parser"), markup,
+    )
+    links = tuple(candidate["url"] for candidate in candidates)
+    assert links == ("https://arbeidsplassen.nav.no/stillinger?q=Lovund+Hotell&v=5",)
+    assert not extract_website_jobs(
+        "https://www.lovund.no/nyheter", BeautifulSoup(markup, "html.parser"), markup,
+    )
+
+    monkeypatch.setenv("SIGNALPOST_NAV_FEED_TOKEN", "a.b.c")
+    monkeypatch.setattr(nav_feed, "_index", {"lovund hotell": [
+        {"uuid": uuid, "name": "Lovund Hotell", "url": detail_url},
+    ]})
+    monkeypatch.setattr(nav_feed, "_token", "a.b.c")
+    monkeypatch.setattr(nav_feed, "_state", "complete")
+    calls = []
+
+    def get(url, budget, *, token):
+        calls.append((url, token))
+        return json.dumps({"uuid": uuid, "status": "ACTIVE", "ad_content": {
+            "title": "Sous Chef at Lovund Hotel", "expires": "2099-01-01",
+            "employer": {"name": "Lovund Hotell", "orgnr": subunit},
+        }}).encode(), {}
+
+    monkeypatch.setattr(nav_feed, "_get", get)
+    subunits = [{"organisation_number": subunit, "name": "Lovund Rorbuhotell"}]
+    assert not nav_feed.nav_feed_jobs_for_company(company, parent, subunits=subunits, budget=_Budget())[0]
+    jobs, _, diagnostics = nav_feed.nav_feed_jobs_for_company(
+        company, parent, subunits=subunits, budget=_Budget(), career_links=links,
+    )
+    assert diagnostics["candidate_ads"] == 1
+    assert jobs[0]["employer_org"] == subunit
+    assert observation_decision(jobs[0]).publishable
+    assert not nav_feed.nav_feed_jobs_for_company(company, parent, budget=_Budget(), career_links=links)[0]
+    assert calls == [(detail_url, "a.b.c"), (detail_url, "a.b.c")]
+
+    monkeypatch.setattr(nav_feed, "_index", {})
+    monkeypatch.setattr(nav_feed, "_token", "")
+    monkeypatch.setattr(nav_feed, "_state", "failed:TimeoutError")
+    direct = (f"https://arbeidsplassen.nav.no/stillinger/stilling/{uuid}",)
+    assert nav_feed.nav_feed_jobs_for_company(
+        company, parent, subunits=subunits, budget=_Budget(), career_links=direct,
+    )[0]
 
 
 def test_registered_feed_resumes_checkpoint_and_removes_inactive_ad(monkeypatch, tmp_path) -> None:
