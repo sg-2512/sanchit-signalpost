@@ -1,0 +1,83 @@
+{
+  "scope": "Targeted local live check with no NAV access or paid APIs. The earlier 100-company smoke report covers the preceding commit.",
+  "run_id": "employer-careers-followup-final-20261201",
+  "started_at": "2026-12-01T15:00:50.252146Z",
+  "completed_at": "2026-12-01T15:02:42.915107Z",
+  "envelopes": 5,
+  "requests": 125,
+  "cost_usd": 0.0,
+  "wall_clock_seconds": 114.1,
+  "validation": {
+    "passed": true,
+    "checks": {
+      "exact_expected_count": true,
+      "unique_organisation_numbers": true,
+      "all_entity_states_terminal": true,
+      "all_module_states_terminal": true,
+      "zero_silent_drops": true,
+      "semantic_consistency": true
+    },
+    "invalid_states": [],
+    "semantic_issues": []
+  },
+  "companies": [
+    {
+      "organisation_number": "918931406",
+      "verified_job_count": 0,
+      "verified_job_urls": [],
+      "scoped_career_diagnostics": {
+        "career_ad_freshness_unproven": 2
+      },
+      "career_portal_diagnostics": {}
+    },
+    {
+      "organisation_number": "860964732",
+      "verified_job_count": 0,
+      "verified_job_urls": [],
+      "scoped_career_diagnostics": {},
+      "career_portal_diagnostics": {}
+    },
+    {
+      "organisation_number": "983792685",
+      "verified_job_count": 0,
+      "verified_job_urls": [],
+      "scoped_career_diagnostics": {},
+      "career_portal_diagnostics": {
+        "request_allowance": 6
+      }
+    },
+    {
+      "organisation_number": "979410522",
+      "verified_job_count": 0,
+      "verified_job_urls": [],
+      "scoped_career_diagnostics": {},
+      "career_portal_diagnostics": {}
+    },
+    {
+      "organisation_number": "920295932",
+      "verified_job_count": 3,
+      "verified_job_urls": [
+        "https://jobb.motek.no/jobs/8664980-har-du-lyst-til-a-jobbe-som-butikkselger-men-ikke-pa-lordager",
+        "https://jobb.motek.no/jobs/8662194-salgsingenior-oslo",
+        "https://jobb.motek.no/jobs/8651850-salgsrepresentant-infrastruktur-og-anlegg-midt-norge"
+      ],
+      "scoped_career_diagnostics": {},
+      "career_portal_diagnostics": {
+        "request_allowance": 6,
+        "read_attempts": 6,
+        "advert_candidates": 4,
+        "verified_adverts": 4
+      }
+    }
+  ],
+  "nh_bemanning_direct_source_check": {
+    "source_url": "https://nh-aps.com/en/craftsman-jobs/",
+    "fetch_error": null,
+    "candidates": 8,
+    "diagnostics": {
+      "career_ad_freshness_unproven": 2
+    },
+    "verified_jobs": 0,
+    "requests": 4
+  }
+}

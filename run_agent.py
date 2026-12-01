@@ -69,7 +69,7 @@ from norway_company_agent.source_policy import (
 from norway_company_agent.identity import apply_entity_identity_gate, published_website_url
 from norway_company_agent.official import fetch_official_modules
 from norway_company_agent.website import fetch_source_page, fetch_website, normalize_homepage, norwegian_presence_path
-from norway_company_agent.verified_items import first_party_news_about_company, is_recruitment_page_url, name_in_text, registered_news_phone, validate_job_item, validate_news_item
+from norway_company_agent.verified_items import employer_portal_host, first_party_news_about_company, is_recruitment_page_url, name_in_text, registered_news_phone, validate_job_item, validate_news_item
 from norway_company_agent.discovery import (
     candidate_site_origin,
     discover_company_websites_keyless,
@@ -107,7 +107,7 @@ from norway_company_agent.connectors.doffin import fetch_doffin_procurement
 from norway_company_agent.connectors.kartverket import geocode_address_kartverket, matches_registered_address
 from norway_company_agent.connectors.regulatory_licenses import fetch_regulatory_licenses
 from norway_company_agent.connectors.dibk import fetch_construction_approval
-from norway_company_agent.connectors.scoped_company_sources import assess_norwegian_presence, fetch_company_press_release, fetch_norwegian_presence, fetch_scoped_newsroom
+from norway_company_agent.connectors.scoped_company_sources import assess_norwegian_presence, fetch_company_press_release, fetch_norwegian_presence, fetch_scoped_newsroom, scoped_company_career_ads
 from norway_company_agent.connectors.esg_certifications import fetch_esg_certifications
 from norway_company_agent.connectors.ats_discovery import verified_career_jobs
 from norway_company_agent.connectors.norid import verify_norid_domain_ownership, discover_norid_domain
@@ -347,14 +347,13 @@ def extract_website_job_observations(profile: dict[str, Any]) -> list[dict[str, 
     value = website.get("value") or {}
     identity = value.get("identity_assessment") or {}
 
-    if website.get("status") != "available" or not identity.get("publishable"):
-        return []
-
-    job_postings = list(value.get("verified_job_adverts") or []) + list(value.get("job_postings") or [])
-    if not job_postings and value.get("pages"):
+    site_publishable = website.get("status") == "available" and bool(identity.get("publishable"))
+    job_postings = list(profile.get("scoped_career_adverts") or [])
+    site_jobs = list(value.get("verified_job_adverts") or []) + list(value.get("job_postings") or []) if site_publishable else []
+    if site_publishable and not site_jobs:
         for page in value.get("pages", []):
-            if page.get("job_postings"):
-                job_postings.extend(page["job_postings"])
+            site_jobs.extend(page.get("job_postings") or [])
+    job_postings.extend(site_jobs)
     if not job_postings:
         return []
 
@@ -371,9 +370,11 @@ def extract_website_job_observations(profile: dict[str, Any]) -> list[dict[str, 
         url = str(item.get("url") or site_url).strip()
         if item.get("requires_ad_verification"):
             continue
-        if item.get("kind") in {"company_site_ad", "verified_career_ad"} and not validate_job_item(
+        scoped = item.get("kind") == "scoped_company_site_ad"
+        if item.get("kind") in {"company_site_ad", "verified_career_ad", "scoped_company_site_ad"} and not validate_job_item(
             item, org=org, company_name=profile.get("name") or "", site_url=site_url,
-            site_publishable=True, subunit_orgs=subunit_orgs,
+            site_publishable=site_publishable, subunit_orgs=subunit_orgs,
+            registry_record=(profile.get("evidence") or {}).get("registry_live"),
         )[0]:
             continue
         key = (title.casefold(), url.casefold())
@@ -391,7 +392,7 @@ def extract_website_job_observations(profile: dict[str, Any]) -> list[dict[str, 
             "platform": "job_board",
             "signal_type": "job_posting",
             "source_url": url,
-            "retrieved_at": retrieved_at,
+            "retrieved_at": item.get("retrieved_at") or retrieved_at,
             "published_at": published_at,
             "content_sha256": digest,
             "exact_entity": True,
@@ -405,7 +406,11 @@ def extract_website_job_observations(profile: dict[str, Any]) -> list[dict[str, 
             "career_link_url": item.get("career_link_url"),
             "active_listing": item.get("active_listing"),
             "ad_text_excerpt": item.get("ad_text_excerpt"),
+            "ad_employer_excerpt": item.get("ad_employer_excerpt"),
+            "employer_portal": item.get("employer_portal"),
             "identity_proof": [
+                {"type": "scoped_career_employer", "organisation_number": org,
+                 "literal_excerpt": (item.get("active_listing") or {}).get("employer_excerpt")} if scoped else
                 {"type": "website_identity_gate", "score": identity.get("score"), "method": identity.get("method")},
                 {"type": "company_career_page", "source_url": item.get("career_source_url"), "linked_url": item.get("career_link_url")},
                 {"type": "job_advert_employer", "name": item.get("employer_name"), "organisation_number": item.get("employer_org")},
@@ -843,6 +848,7 @@ def enrich_single_company(
     from types import SimpleNamespace
     from urllib.parse import urlsplit
     site_records: dict[str, Any] = {}
+    career_review: dict[str, int] = {}
     site_requests = 0
     site_limit = max(0, effective_company_cap - budget.attributed_request_count() - 4)
 
@@ -1343,15 +1349,6 @@ def enrich_single_company(
             if newsroom:
                 site_limit = site_requests + min(5, effective_company_cap - budget.attributed_request_count())
                 release_observations.extend(fetch_scoped_newsroom(newsroom, scope=scope, org=org, company=name, budget=site_budget))
-    elif source_policy == OFFICIAL_SAFE:
-        website = (profile["evidence"].get("website") or {}).get("value") or {}
-        release_urls = dict.fromkeys(url for page in website.get("pages") or [] for url in page.get("press_release_links") or [])
-        already_fetched = {item["source_url"] for item in release_observations}
-        for url in list(release_urls)[:2]:
-            if url not in already_fetched and can_run_optional(cost=2, reserve=5):
-                article = fetch_company_press_release(url, org=org, company=name, budget=budget)
-                if article:
-                    release_observations.append(article)
 
     # 4. Extract observations from enriched profile
     # (observations list is initialized at function start and preserves Norid observations)
@@ -1363,6 +1360,23 @@ def enrich_single_company(
     # Website news & job announcements (validated in Step 9 before appending to observations)
     web_news_obs = extract_website_news_observations(profile)
     website_value = (profile.get("evidence", {}).get("website", {}).get("value") or {})
+    if source_policy == OFFICIAL_SAFE:
+        def fetch_career_candidate(url: str) -> dict[str, Any] | None:
+            nonlocal site_limit
+            if not can_run_optional(cost=2):
+                career_review["career_budget_unavailable"] = career_review.get("career_budget_unavailable", 0) + 1
+                return None
+            site_limit = site_requests + min(3, effective_company_cap - budget.attributed_request_count())
+            page, _ = fetch_source_page(url, budget=site_budget)
+            return page
+
+        profile["scoped_career_adverts"] = scoped_company_career_ads(
+            profile, [*(website_value.get("pages") or []),
+                      *(page for record in site_records.values() for page in (record.get("value") or {}).get("pages", []))],
+            fetch=fetch_career_candidate, diagnostics=career_review,
+        )
+        if career_review:
+            website_value["scoped_career_diagnostics"] = career_review
     if verified_website:
         pages = website_value.setdefault("pages", [])
         candidates = list(website_value.get("job_postings") or [])
@@ -1391,6 +1405,11 @@ def enrich_single_company(
         inline_adverts = []
         for page in pages:
             candidates.extend(page.get("job_postings") or [])
+            candidates.extend({
+                "url": link, "source_url": page["url"],
+                "employer_portal": {"source_url": page["url"], "linked_url": link,
+                                    "content_sha256": page.get("content_sha256"), "retrieved_at": page.get("retrieved_at")},
+            } for link in page.get("employer_career_links") or [] if employer_portal_host(link))
             if advert := inline_career_advert(page):
                 inline_adverts.append(advert)
         locations = (profile["evidence"].get("locations", {}).get("value") or {}).get("locations") or []
@@ -1426,6 +1445,14 @@ def enrich_single_company(
             if advert.get("kind") == "company_site_ad" and advert["url"] not in known_pages:
                 pages.append({"url": advert["url"], "content_sha256": advert["content_sha256"],
                               "main_text_excerpt": advert["ad_text_excerpt"]})
+        if source_policy == OFFICIAL_SAFE:
+            release_urls = dict.fromkeys(url for page in pages for url in page.get("press_release_links") or [])
+            already_fetched = {item["source_url"] for item in release_observations}
+            for url in list(release_urls)[:2]:
+                if url not in already_fetched and can_run_optional(cost=2, reserve=5):
+                    article = fetch_company_press_release(url, org=org, company=name, budget=budget)
+                    if article:
+                        release_observations.append(article)
     web_jobs_obs = extract_website_job_observations(profile)
 
     # Official registry observations
@@ -1633,7 +1660,8 @@ def enrich_single_company(
             **o, "title": t, "url": u, "content_sha256": sha,
             "kind": o.get("kind") or ("nav_ad" if "arbeidsplassen.nav.no" in u else ""),
         }
-        ok, _ = validate_job_item(cand, org=org, company_name=c_name, site_url=site_url, site_publishable=verified_website, subunit_orgs=sub_orgs_hiring)
+        ok, _ = validate_job_item(cand, org=org, company_name=c_name, site_url=site_url, site_publishable=verified_website,
+                                  subunit_orgs=sub_orgs_hiring, registry_record=reg_live_rec)
         if ok:
             all_job_obs.append(o)
     observations.extend(all_job_obs)
@@ -1669,6 +1697,9 @@ def enrich_single_company(
                         "career_link_url": o.get("career_link_url"),
                         "active_listing": o.get("active_listing"),
                         "ad_text_excerpt": o.get("ad_text_excerpt"),
+                        "ad_employer_excerpt": o.get("ad_employer_excerpt"),
+                        "employer_portal": o.get("employer_portal"),
+                        "retrieved_at": o.get("retrieved_at"),
                     }
                     for o in all_job_obs
                 ],
@@ -2113,7 +2144,7 @@ def main() -> int:
         existing_ids = {ob.get("id") for ob in resumed_observations}
         for prof_obj in state.values():
             for ob in extract_website_job_observations(prof_obj):
-                if ob.get("kind") in {"company_site_ad", "verified_career_ad"} and ob["id"] not in existing_ids:
+                if ob.get("kind") in {"company_site_ad", "verified_career_ad", "scoped_company_site_ad"} and ob["id"] not in existing_ids:
                     resumed_observations.append(ob)
                     existing_ids.add(ob["id"])
         obs_by_org: dict[str, list[dict[str, Any]]] = {}

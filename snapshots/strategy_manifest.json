@@ -1,7 +1,7 @@
 {
   "manifest_version": "1.0.0",
-  "created_at": "2026-12-01T10:20:24.959148+00:00",
-  "git_commit": "b2c0789ae4e2eac39eedbd21e0a62f44cc076a8b",
+  "created_at": "2026-12-01T15:00:42.530744+00:00",
+  "git_commit": "0e04e28a5b9675413b501d7de78b90be8284b75d",
   "git_dirty": true,
   "environment": {
     "python_version": "3.14.2",
@@ -103,16 +103,16 @@
     "strategies/freeze.py": "a5116919a5188be7ea56cc7969ad7cd8acc79a8db6c0ae422dfe78694cfdcd35"
   },
   "connector_files": {
-    "config/source-rights.json": "d8c34373782f56e692ce074f3510e3ff94bef30c57d4ccb130c6b7b4fe88e257",
+    "config/source-rights.json": "747f26c78d12fb50b4297b66dd42ef4b70fdef2034c8e852151e1cf9b6f59db6",
     "pyproject.toml": "11e781fb8891d89b1dbc9757c790a17c6bb5b24e45ed63c233acab70695e2af2",
-    "run_agent.py": "ef42e6b582df989b2b480c48780dfbab30a013dc9d99e41f6556f0dfd68aead0",
+    "run_agent.py": "709895a81801e05c345f4d7e16ed56bdcd285620b0f576f636cae1cc68b3ba54",
     "scripts/evaluate_external_footprint.py": "cf6a358b16bc468a061ed63b36006d428ebc3531f92a3c3f7bddebb6283f271a",
     "scripts/prepare_external_audit.py": "8ccac9c58baa88fb499ca28af308daa8753597482a391ff9031f787affbfa513",
     "src/norway_company_agent/__init__.py": "8561d0ab5d5158a7bb347e6e2d583beb7dd31dbaed6ea3ebb7507b5036331ab1",
-    "src/norway_company_agent/batch.py": "2a4b2e89f4308553e51053885c6be5cabb725eb5730520b4263ac80bc294685a",
+    "src/norway_company_agent/batch.py": "12859da90ffb0e2f460890ebf8c6b6db0ce7b98f5029b1f5955f15798afeb8d1",
     "src/norway_company_agent/budget.py": "eafa8f08535640094e24d36dcaf5a11cabd2b7d623ea595fed81c3c02b4fbcf8",
     "src/norway_company_agent/connectors/__init__.py": "1bedf8949a770ed71b6477c134275d8b5a705a5c039357ab9bccfe9036096b48",
-    "src/norway_company_agent/connectors/ats_discovery.py": "4a0b8081ee43c9dff611f1aa9c73190021277ad084ab841c7cc592b1f618cdc3",
+    "src/norway_company_agent/connectors/ats_discovery.py": "d04b06b5d5c110438db48c9c2c3d5671e2c3edf77e42de630447ca4495045549",
     "src/norway_company_agent/connectors/dibk.py": "03c141ef3570e1d38ef46202d469ae5798d482fcbe69faab2e7d0a98c5453eb1",
     "src/norway_company_agent/connectors/doffin.py": "9efb5e7a687e65680ad61d19f2b44b22382b1c46493399cab8aa56060a83fd76",
     "src/norway_company_agent/connectors/esg_certifications.py": "13d15b491663c7c0ac72da66d0ba9e05390103ae082d7c332099b38fd05873e7",
@@ -136,7 +136,7 @@
     "src/norway_company_agent/connectors/patentstyret.py": "07a47348eeecea414158f99bea7f7bed7c9a35c868cf80e3286e0fed20fd8f7c",
     "src/norway_company_agent/connectors/press_wire.py": "6042e6615377f0e073534d3e8fbd2c5a9f4679ad8bf0a8471395e23a6a9f5c01",
     "src/norway_company_agent/connectors/regulatory_licenses.py": "3c7e53b92acc869bf1bb3fefa19d231ee18247aa7878a5f4a2866edbe065f1c2",
-    "src/norway_company_agent/connectors/scoped_company_sources.py": "8adb4094d8d6489d4422f398a779717b5dbfde283a2e21287d3cf4f27cbebca2",
+    "src/norway_company_agent/connectors/scoped_company_sources.py": "6786e9c893c1dd4e3c80c6a151fb0ebdf1efc4789ba399f0323f9dde075a9eb5",
     "src/norway_company_agent/connectors/social_discovery.py": "6e489e2c8c7d1eb2d41c58820547551f80cc0b6e70e37016a3c8f823f754fe94",
     "src/norway_company_agent/connectors/ssb_benchmarks.py": "7eb7557aaff3f8044dda63536d5819b80aa3362ef239a13b4535c5e91847d6a0",
     "src/norway_company_agent/connectors/subunits.py": "f0ddbeeb1fae05b7876f5d1d2bb7c3b5743523df24b28bc7a895e4bc65da5060",
@@ -156,7 +156,7 @@
     "src/norway_company_agent/operations.py": "088714dbe24e97dc504fa7aaf31dd806e51743cd097df03894759efd3ed852e7",
     "src/norway_company_agent/promotion.py": "421db1c83ab17e62759f9b043e9c02f4d9b8911b91c4208a47eab882aed6e889",
     "src/norway_company_agent/public_http.py": "75bd5df78b587acb8f192b51b7cdedc5bba1f0ce51556bfdbd4ac0f9c49b88a7",
-    "src/norway_company_agent/publication.py": "5a27caf8c1cc521c85c4cad1953e6a132e01194d6f9a08d45872235e3e8fab76",
+    "src/norway_company_agent/publication.py": "b5921d1f646a53f21b12332572afd7394580b5c145ffef42ebe16cc7d9ea68c8",
     "src/norway_company_agent/refresh.py": "6e3ab1a8f0af409e055b7837e4108607d598b0b3f521ba3e0b7779011af3b206",
     "src/norway_company_agent/research.py": "adc1c9d565483aba1e20eb8e828bfe3d70fa389aefdbf691450fd1a013ed03e8",
     "src/norway_company_agent/sampling.py": "e62566fd4015550f3075ea8eb38a58afe26b9b79294d63181c3403c81e84a090",
@@ -168,10 +168,10 @@
     "src/norway_company_agent/source_policy.py": "25cd0f5c2f2ffe973a064e20831ee05b52a12a970e5a89baa193e73463f8f6ab",
     "src/norway_company_agent/synthesis.py": "71206cdd5d3f53d84ec33a1a2c1e75241a9efd6692af0a2099d5319568283d4e",
     "src/norway_company_agent/templates/showcase.html": "7409dd95e7fb3d45304056a827fdb2906c0f3bea6362fd0cdfe7e766a23be75b",
-    "src/norway_company_agent/verified_items.py": "4cb3883fe1f800c655438adcfff88212a5fa4b0c5837d785a9949c8c306bac64",
-    "src/norway_company_agent/website.py": "03ef55378c3ebf6b03cbf548b5fc9f76df1d518f129ceb529d02a81d51699359",
+    "src/norway_company_agent/verified_items.py": "bf9b481832602b47001a1f5e0c50ee1a73e797bcaea64a684db3a070b5f4b4d6",
+    "src/norway_company_agent/website.py": "fd60f64de1e10743a59138b4b491e57b68b915bba662112cb112b3da0af80da8",
     "src/norway_company_agent/workspace.py": "f7d75cd1d869ab216f984f3d2732a64aba8dd4889b1cf267eba2907998b95322",
     "uv.lock": "c5203856afc02513eaf5ef4b3826829691bc66a74371dfa075004efac025af29"
   },
-  "overall_manifest_hash": "ff28f076292defb1e03e42fa22c2f2328960d4600a1fa4d387603c0b465120cc"
+  "overall_manifest_hash": "e2d44c27877eb7d7ffbdcd4f2b7647164c37d9f901657ed0c6d3b20627aa65af"
 }

@@ -109,8 +109,26 @@ def is_recruitment_page_url(url: str) -> bool:
     return any(urllib.parse.unquote(part).casefold() in {
         "job", "jobs", "career", "careers", "jobb", "karriere", "stilling",
         "stillinger", "ledig-stilling", "ledige-stillinger", "vacancies", "recruitment",
-        "jobb-hos-oss", "jobbe-hos-oss", "work-with-us",
+        "jobb-hos-oss", "jobbe-hos-oss", "work-with-us", "ledige-jobber",
     } for part in path_segments(url))
+
+
+def is_recruitment_index_label(label: str) -> bool:
+    return bool(re.fullmatch(
+        r"(?:jobs|careers(?: home)?|open (?:jobs|positions)|(?:view|see) (?:all |available )?jobs|"
+        r"job vacancies|karriere|(?:se )?(?:våre )?ledige (?:jobber|stillinger)|jobb(?:e)? hos oss)",
+        _norm_text(label), re.I,
+    ))
+
+
+def employer_portal_host(url: str) -> bool:
+    host = host_of(url)
+    return (host.startswith(("career.", "careers.", "jobs.", "jobb.", "karriere."))
+            and registered_domain(url) not in {"finn.no", "linkedin.com", "indeed.com", "nav.no"})
+
+
+_PORTAL_AD = re.compile(r"/(?:jobs/[0-9]+(?:-[^/]+)?|(?:[^/]+/)?job/[A-Za-z]*-?[0-9]{4,}|job/[^/]+-jid-[0-9]+)/?")
+_PORTAL_CLOSED = re.compile(r"\b(?:no longer accepting|(?:job|position|vacancy|application) (?:has closed|is closed|is no longer available)|stillingen er (?:besatt|trukket)|søknadsfristen (?:er )?utløpt)\b", re.I)
 
 
 def _looks_like_leaf(segment: str) -> bool:
@@ -326,6 +344,7 @@ def validate_job_item(
     site_url: str = "",
     site_publishable: bool = False,
     subunit_orgs: Any = (),
+    registry_record: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Return (ok, reason). Applied to every job item right before publication."""
     url = _norm_text(item.get("url"))
@@ -341,6 +360,9 @@ def validate_job_item(
         return False, "disallowed_source"
 
     kind = str(item.get("kind") or "")
+    if kind == "scoped_company_site_ad":
+        from .connectors.scoped_company_sources import validate_scoped_career_ad
+        return validate_scoped_career_ad(item, org, company_name, registry_record or {}, subunit_orgs)
     if kind == "ats_ad":
         # A tenant match or link on a careers index is a lead, not proof that
         # the individual advert was fetched and remains open.
@@ -385,6 +407,34 @@ def validate_job_item(
         site_domain = registered_domain(site_url)
         if not site_publishable or not source_domain or source_domain != site_domain:
             return False, "career_link_not_verified"
+        if portal := item.get("employer_portal"):
+            from datetime import timedelta
+
+            today = datetime.now(timezone.utc).date()
+            listing = item.get("active_listing") or {}
+            portal_url = str(item.get("career_link_url") or "")
+            index = str(listing.get("source_url") or "")
+            posting = parse_iso_date(item.get("published_at"))
+            closing = parse_iso_date(item.get("valid_through"))
+            valid = (
+                all(address.startswith("https://") for address in (url, portal_url, index))
+                and employer_portal_host(portal_url)
+                and host == host_of(portal_url) == host_of(index)
+                and _PORTAL_AD.fullmatch(urllib.parse.urlsplit(url).path)
+                and portal.get("source_url") == item.get("career_source_url")
+                and portal.get("linked_url") == portal_url
+                and listing.get("advert_url") == url
+                and item.get("source_url") == url
+                and all(parse_iso_date(row.get("retrieved_at")) == today
+                        and re.fullmatch(r"[a-f0-9]{64}", str(row.get("content_sha256") or ""))
+                        for row in (item, listing, portal))
+                and ((item.get("employer_org") in {org, *map(str, subunit_orgs or ())})
+                     if item.get("employer_org") else _norm_text(item.get("employer_name")).casefold() == _norm_text(company_name).casefold())
+                and posting and posting <= today
+                and (closing >= today if closing else today - posting <= timedelta(days=30))
+                and not _PORTAL_CLOSED.search(str(item.get("ad_text_excerpt") or ""))
+            )
+            return (True, "verified_employer_portal_ad") if valid else (False, "employer_portal_ad_unproven")
         public_board_hosts = {"boards.greenhouse.io", "job-boards.greenhouse.io", "jobs.lever.co", "jobs.eu.lever.co", "jobs.ashbyhq.com"}
         linked_html_board = host == "job-boards.eu.greenhouse.io" or (host.endswith(".teamtailor.com") and host not in {"app.teamtailor.com", "tt.teamtailor.com", "www.teamtailor.com"})
         if linked_html_board:

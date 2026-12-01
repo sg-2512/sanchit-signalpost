@@ -18,6 +18,7 @@ from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 
 from bs4 import BeautifulSoup
+from bs4.element import Tag
 import extruct
 from protego import Protego
 import tldextract
@@ -25,7 +26,7 @@ import trafilatura
 
 from .evidence import evidence, utc_now
 from .public_http import assert_public_url, connect_public_socket, public_opener
-from .verified_items import cision_release_channel, first_party_news_about_company, is_generic_job_title, is_hub_url, is_recruitment_page_url, is_website_policy_page, parse_iso_date
+from .verified_items import cision_release_channel, first_party_news_about_company, is_generic_job_title, is_hub_url, is_recruitment_index_label, is_recruitment_page_url, is_website_policy_page, parse_iso_date
 
 USER_AGENT = "builderr-signalpost-poc/0.1 (+https://builderr.ai)"
 SOCIAL_HOSTS = {
@@ -697,7 +698,13 @@ def extract_website_news(page_url: str, soup: BeautifulSoup, raw_html: str, page
 def extract_website_jobs(page_url: str, soup: BeautifulSoup, raw_html: str, page_sha256: str | None = None) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
-    is_career_page = any(k in page_url.lower() for k in ["stilling", "karriere", "jobb", "career", "vacanc", "work-with-us", "bli-med", "open-position", "rekruttering", "jobbe-hos-oss"])
+    page_segments = [part.casefold() for part in urllib.parse.urlsplit(page_url).path.split("/") if part]
+    main = soup.select_one("main, [role=main], article") or soup.body or soup
+    named_job_index = any(part.endswith(("-jobs", "-jobber")) for part in page_segments)
+    job_index = (named_job_index or is_recruitment_page_url(page_url)) and any(
+        is_recruitment_index_label(node.get_text(" ", strip=True)) for node in main.select("h1,h2")[:8]
+    )
+    is_career_page = job_index or any(k in page_url.lower() for k in ["stilling", "karriere", "jobb", "career", "vacanc", "work-with-us", "bli-med", "open-position", "rekruttering", "jobbe-hos-oss"])
     real_page_sha = page_sha256 or hashlib.sha256(raw_html.encode("utf-8", errors="replace")).hexdigest()
 
     selectors = [
@@ -770,6 +777,20 @@ def extract_website_jobs(page_url: str, soup: BeautifulSoup, raw_html: str, page
         resolved_href = urllib.parse.urljoin(page_url, href)
         parsed_link = urllib.parse.urlsplit(resolved_href)
         resolved_path = parsed_link.path
+        link_label = anchor.get_text(" ", strip=True)
+        job_entry_link = job_index and (anchor.find_parent(["h2", "h3", "h4", "h5"]) or (
+            named_job_index and anchor.find_parent("div", class_="entry-content")
+            and any(isinstance(sibling, Tag) and sibling.name == "hr" for sibling in anchor.parent.children)
+        ))
+        company_job_link = bool(job_entry_link and len(link_label) >= 6
+                                and link_label.casefold() not in {"read more", "les mer"}
+                                and not is_generic_job_title(link_label)
+                                and not is_hub_url(resolved_href)
+                                and parsed_link.scheme == "https"
+                                and parsed_link.hostname == urllib.parse.urlsplit(page_url).hostname
+                                and not parsed_link.query and not parsed_link.fragment
+                                and (named_job_index
+                                     or re.search(r"/(?:job|jobs|stilling|stillinger)/", resolved_path, re.I)))
         nav_search_link = (
             is_career_page and parsed_link.scheme == "https"
             and parsed_link.netloc == "arbeidsplassen.nav.no" and resolved_path.rstrip("/") == "/stillinger"
@@ -778,14 +799,14 @@ def extract_website_jobs(page_url: str, soup: BeautifulSoup, raw_html: str, page
         same_site_job = (
             is_career_page and _registered_domain(resolved_href) == _registered_domain(page_url)
             and resolved_href.rstrip("/") != page_url.rstrip("/")
-            and bool(re.search(r"/(?:jobs/[0-9]+(?:-[^/]+)?|job/[^/]+-jid-[0-9]+|career[s]?/openings/[^/]+|ledig-stilling(?:-[0-9]+)?|ledige-stillinger-[^/]+|(?:ledige-stillinger|stillinger|jobb|jobb-hos-oss|jobbe-hos-oss)/[^/]+)/?$", resolved_path, re.I))
+            and bool(re.search(r"/(?:jobs/[0-9]+(?:-[^/]+)?|job/(?:[0-9]+|[^/]+-jid-[0-9]+)|career[s]?/openings/[^/]+|ledig-stilling(?:-[0-9]+)?|ledige-stillinger-[^/]+|(?:ledige-stillinger|stillinger|jobb|jobb-hos-oss|jobbe-hos-oss)/[^/]+)/?$", resolved_path, re.I))
         )
         linked_careers_host = (
             urllib.parse.urlsplit(resolved_href).scheme == "https"
             and (urllib.parse.urlsplit(resolved_href).hostname or "").split(".")[0] in {"careers", "karriere", "jobs", "jobb"}
             and _registered_domain(resolved_href) == _registered_domain(page_url)
         )
-        if (same_site_job or linked_careers_host or nav_search_link or any(ats in href.lower() for ats in ats_domains)) and not href.startswith(("tel:", "mailto:", "javascript:", "#")):
+        if (company_job_link or same_site_job or linked_careers_host or nav_search_link or any(ats in href.lower() for ats in ats_domains)) and not href.startswith(("tel:", "mailto:", "javascript:", "#")):
             clean_href = urllib.parse.urljoin(page_url, href)
             parsed_ats = urllib.parse.urlparse(clean_href)
             a_text = anchor.get_text(" ", strip=True) or anchor.get("title") or ""
@@ -812,7 +833,7 @@ def extract_website_jobs(page_url: str, soup: BeautifulSoup, raw_html: str, page
                     "published_at": None,
                     "excerpt": f"Link to recruitment ATS page {clean_href} found on {page_url}",
                     "content_sha256": real_page_sha,
-                    "kind": "ats_ad",
+                    "kind": "scoped_listing_card" if company_job_link else "ats_ad",
                     "requires_ad_verification": True,
                 })
                 if len(jobs) >= 8:
@@ -1096,6 +1117,27 @@ def _recruitment_index_links(base_url: str, soup: BeautifulSoup) -> list[str]:
     ))[:4]
 
 
+def employer_career_links(base_url: str, soup: BeautifulSoup) -> list[str]:
+    links = []
+    base = urllib.parse.urlsplit(base_url)
+    for anchor in soup.select("a[href]"):
+        if not is_recruitment_index_label(anchor.get_text(" ", strip=True)):
+            continue
+        target = urllib.parse.urlsplit(urllib.parse.urljoin(base_url, str(anchor["href"])))
+        if target.scheme != "https" or not target.hostname or target.username or target.password:
+            continue
+        if target.hostname == base.hostname and target.path.rstrip("/") == base.path.rstrip("/"):
+            continue
+        if target.query:
+            continue
+        link = target._replace(fragment="").geturl()
+        if link not in links:
+            links.append(link)
+        if len(links) == 4:
+            break
+    return links
+
+
 def _recruitment_table_rows(url: str, soup: BeautifulSoup) -> list[dict[str, str]]:
     if not is_recruitment_page_url(url):
         return []
@@ -1303,8 +1345,9 @@ def _priority_links(base_url: str, soup: BeautifulSoup, limit: int = 5, check_si
     selected: list[str] = []
     for bucket in (
         _branch_links(base_url, soup, company_name)[:1],
-        identity_pages,
+        identity_pages[:2],
         sorted_careers[:1],
+        identity_pages[2:],
         sorted_news[:1],
         sorted_others,
         sorted_careers[1:],
@@ -1410,6 +1453,7 @@ def _fetch_secondary_page(url: str, *, homepage_domain: str, timeout: float, max
             "norwegian_presence_links": _norwegian_presence_links(final_url, page_soup),
             "branch_candidate_links": _branch_links(final_url, page_soup, identity_name),
             "recruitment_index_links": _recruitment_index_links(final_url, page_soup),
+            "employer_career_links": employer_career_links(final_url, page_soup),
             "recruitment_listing_rows": _recruitment_table_rows(final_url, page_soup),
             "inline_recruitment_roles": _inline_recruitment_roles(final_url, page_soup),
             "newsroom_links": _linked_newsrooms(final_url, page_soup),
@@ -1746,6 +1790,9 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
 
         pages = [{
             "url": final_url,
+            "retrieved_at": utc_now(),
+            "identity_text_excerpt": value["identity_text_excerpt"],
+            "employer_career_links": employer_career_links(final_url, soup),
             "title": title[:500],
             "heading": soup.h1.get_text(" ", strip=True)[:300] if soup.h1 else "",
             "visible_text_excerpt": value["visible_text_excerpt"],
@@ -1860,7 +1907,7 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
         verified_job_adverts: list[dict[str, Any]] = []
         fetched_page_by_url = {str(page.get("url") or "").rstrip("/"): page for page in pages}
         for candidate in all_job_postings:
-            if not candidate.get("requires_ad_verification") or checked_job_ads >= 2:
+            if not candidate.get("requires_ad_verification") or candidate.get("kind") == "scoped_listing_card" or checked_job_ads >= 2:
                 continue
             ad_url = str(candidate.get("url") or "")
             career_url = str(candidate.get("source_url") or "")
@@ -1869,10 +1916,14 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
                     or is_hub_url(ad_url) or not career_page):
                 continue
             checked_job_ads += 1
-            ad_page, _, count, size, latency, error = _fetch_secondary_page(
-                ad_url, homepage_domain=homepage_domain, timeout=timeout,
-                max_bytes=min(max_bytes, 1_000_000),
-            )
+            ad_page = fetched_page_by_url.get(ad_url.rstrip("/"))
+            if ad_page:
+                count, size, latency, error = 0, 0, 0, None
+            else:
+                ad_page, _, count, size, latency, error = _fetch_secondary_page(
+                    ad_url, homepage_domain=homepage_domain, timeout=timeout,
+                    max_bytes=min(max_bytes, 1_000_000),
+                )
             requests += count
             bytes_received += size
             if latency:
@@ -1881,7 +1932,8 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
                 if error:
                     crawl_errors.append({"url": ad_url, "error": error})
                 continue
-            pages.append(ad_page)
+            if ad_page not in pages:
+                pages.append(ad_page)
             fetched_page_by_url[ad_url.rstrip("/")] = ad_page
             ad_text = str(ad_page.get("main_text_excerpt") or "")
             ad_title = str(ad_page.get("title") or "")
@@ -1909,6 +1961,7 @@ def _fetch_website(url: str | None, *, timeout: float = 15.0, max_bytes: int = 4
             })
         all_job_postings.extend(verified_job_adverts)
         value["verified_job_adverts"] = verified_job_adverts
+        value["employer_career_links"] = pages[0]["employer_career_links"]
 
         if not any(item.get("verification") == "feed_listing" for item in all_news_items) and not any(
                    item.get("published_at") and str(item.get("url") or "").startswith("https://")

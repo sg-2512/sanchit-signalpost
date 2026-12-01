@@ -131,6 +131,93 @@ def test_company_careers_subdomain_retains_the_jobs_index_and_checks_employer():
     assert not validate_job_item({**job, "employer_org": "111111111"}, **kwargs)[0]
 
 
+def test_verified_external_employer_portal_requires_exact_employer_and_current_index():
+    from bs4 import BeautifulSoup
+    from norway_company_agent.website import employer_career_links
+
+    source = "https://example.no/karriere"
+    portal = "https://careers.example-group.com/"
+    index = portal + "jobs"
+    advert = portal + "instrument-technician/job/R-176028"
+    markup = f'<a href="{portal}">Careers Home</a><a href="https://unrelated.no">Contact</a>'
+    assert employer_career_links(source, BeautifulSoup(markup, "html.parser")) == [portal]
+    stamp = datetime.now(timezone.utc)
+    proof = {"source_url": source, "linked_url": portal, "retrieved_at": stamp.isoformat(),
+             "content_sha256": hashlib.sha256(markup.encode()).hexdigest()}
+    metadata = {"@type": "JobPosting", "title": "Instrument Technician",
+                "datePosted": stamp.date().isoformat(), "hiringOrganization": {"name": "Example AS"}}
+    pages = {portal + "robots.txt": b"User-agent: *\nAllow: /", portal: b'<a href="/jobs">Search Jobs</a>',
+             index: f'<a href="{advert}">Instrument Technician</a>'.encode()}
+
+    def read(url, *_):
+        if url == advert:
+            return f'<script type="application/ld+json">{json.dumps(metadata)}</script><main>Apply now</main>'.encode()
+        return pages[url]
+
+    def collect():
+        with patch("norway_company_agent.connectors.ats_discovery._read_job_source", side_effect=read):
+            return verified_career_jobs(
+                [{"url": portal, "source_url": source, "employer_portal": proof}],
+                site_url="https://example.no", company_name="Example AS", org="923609016",
+                subunit_orgs=(), budget=BudgetTracker(max_requests=20), max_requests=6,
+            )
+
+    job, = collect()
+    kwargs = {"org": "923609016", "company_name": "Example AS", "site_url": "https://example.no", "site_publishable": True}
+    assert validate_job_item(job, **kwargs)[0]
+    assert not validate_job_item({**job, "active_listing": {**job["active_listing"], "advert_url": portal + "job/9999"}}, **kwargs)[0]
+    metadata["hiringOrganization"]["name"] = "Example Group Ltd"
+    assert collect() == []
+
+
+def test_registered_company_job_page_can_prove_employer_without_publishing_domain():
+    from bs4 import BeautifulSoup
+    from norway_company_agent.connectors.scoped_company_sources import scoped_company_career_ads
+    from norway_company_agent.website import extract_website_jobs
+    from run_agent import extract_website_job_observations
+
+    site = "https://company.no"
+    hub = site + "/en/craftsman-jobs/"
+    url = site + "/en/electricians-for-project-in-bergen/"
+    markup = f'<main><div class="entry-content"><h2>Jobs</h2><hr><a href="{url}">Electricians for project in Bergen</a></div></main>'
+    owner = "Example AS Flatavegen 4 NO-2050 Jessheim"
+    now = datetime.now(timezone.utc)
+    stamp = now.isoformat()
+    registry = {"status": "available", "source_type": "official_registry_live", "content_sha256": "a" * 64,
+                "retrieved_at": stamp, "source_url": "https://data.brreg.no/enhetsregisteret/api/enheter/923609016",
+                "value": {"organisation_number": "923609016", "name": "Example AS", "website": "www.company.no",
+                          "forretningsadresse": {"adresse": ["Flatavegen 4"], "postnummer": "2050"}}}
+    pages = [
+        {"url": hub, "heading": "Jobs", "identity_text_excerpt": owner, "retrieved_at": stamp, "content_sha256": "b" * 64,
+         "job_postings": extract_website_jobs(hub, BeautifulSoup(markup, "html.parser"), markup)},
+        {"url": url, "heading": "Electricians for project in Bergen", "identity_text_excerpt": owner,
+         "main_text_excerpt": ("We are looking for experienced electricians. Send your CV or apply through the form. "
+                               f"Application deadline: {(now.date() + timedelta(days=7)).isoformat()}"),
+         "retrieved_at": stamp, "content_sha256": "c" * 64, "article_publication_date": now.date().isoformat()},
+    ]
+    profile = {"organisation_number": "923609016", "name": "Example AS", "evidence": {"registry_live": registry,
+                "website": {"status": "source_error", "source_url": site}}}
+    diagnostic = {}
+    profile["scoped_career_adverts"] = scoped_company_career_ads(profile, pages, fetch=lambda _: None, diagnostics=diagnostic)
+    job, = profile["scoped_career_adverts"]
+    assert diagnostic == {"verified_scoped_company_ad": 1}
+    observation, = extract_website_job_observations(profile)
+    assert observation["source_url"] == url and observation["retrieved_at"] == stamp
+    profile["evidence"]["jobs"] = {"status": "available", "source_url": url, "retrieved_at": stamp,
+                                   "content_sha256": job["content_sha256"], "value": {"items": [job]}}
+    envelope = terminal_envelope(profile, run_id="test", modules=("website",), started_at=stamp,
+                                 completed_at=stamp, require_legal_operator=True)
+    claims = {c["field"]: c for c in envelope["claims"]}
+    assert claims["official_website"]["availability"] != "available"
+    assert claims["job_postings"]["availability"] == "available"
+    sources = {e["source_url"] for e in envelope["evidence"] if e["id"] in claims["job_postings"]["evidence_ids"]}
+    assert sources == {url, hub, registry["source_url"]}
+    kwargs = {"org": "923609016", "company_name": "Example AS", "registry_record": registry}
+    assert not validate_job_item({**job, "employer_org": "111111111"}, **kwargs)[0]
+    assert not validate_job_item({**job, "ad_text_excerpt": job["ad_text_excerpt"].split("Application deadline:")[0]}, **kwargs)[0]
+    assert not validate_job_item({**job, "valid_through": (now.date() - timedelta(days=1)).isoformat()}, **kwargs)[0]
+
+
 def test_board_discovery_rejects_hidden_wrong_tenant_and_unsafe_urls():
     board = "https://jobs.ashbyhq.com/example"
     rows = [

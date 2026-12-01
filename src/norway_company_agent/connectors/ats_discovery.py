@@ -33,7 +33,7 @@ from typing import Any, Iterable
 from bs4 import BeautifulSoup
 from protego import Protego
 
-from ..verified_items import host_of, is_generic_job_title, is_hub_url, parse_iso_date, registered_domain
+from ..verified_items import _PORTAL_AD, _PORTAL_CLOSED, employer_portal_host, host_of, is_generic_job_title, is_hub_url, parse_iso_date, registered_domain
 from ..website import USER_AGENT as CRAWLER_AGENT, _jsonld_jobs, assert_public_url, extract_job_deadline
 from ..public_http import public_opener
 from .job_boards import board_endpoint, listed_adverts
@@ -139,6 +139,8 @@ def verified_career_jobs(
         host = host_of(url)
         if host.endswith(".myworkdayjobs.com") or board_endpoint(url):
             return 0
+        if candidate.get("employer_portal"):
+            return 1
         path = urllib.parse.urlsplit(url).path.rstrip("/")
         if registered_domain(url) == site_domain and (path.endswith("/jobs") or host.split(".")[0] in {"careers", "karriere", "jobs", "jobb"} and not path):
             return 1
@@ -147,6 +149,8 @@ def verified_career_jobs(
     for candidate in sorted(candidates, key=priority):
         if remaining < 1:
             break
+        if candidate.get("kind") == "scoped_listing_card":
+            continue
         url = str(candidate.get("url") or "")
         linked_from = str(candidate.get("source_url") or "")
         host = host_of(url)
@@ -157,7 +161,15 @@ def verified_career_jobs(
         public_board = board_endpoint(url)
         teamtailor = host.endswith(".teamtailor.com") and host not in {"app.teamtailor.com", "tt.teamtailor.com", "www.teamtailor.com"}
         eu_greenhouse = host == "job-boards.eu.greenhouse.io"
-        if not (first_party or workday or public_board or teamtailor or eu_greenhouse):
+        linked_portal = candidate.get("employer_portal") if not (first_party or workday or public_board or teamtailor or eu_greenhouse) else None
+        if linked_portal and (
+            not employer_portal_host(url)
+            or not re.fullmatch(r"[a-f0-9]{64}", str(linked_portal.get("content_sha256") or ""))
+            or parse_iso_date(linked_portal.get("retrieved_at")) != today
+            or linked_portal.get("linked_url") != url or linked_portal.get("source_url") != linked_from
+        ):
+            linked_portal = None
+        if not (first_party or workday or public_board or teamtailor or eu_greenhouse or linked_portal):
             continue
         seen.add(url)
         if host not in robots_by_host:
@@ -181,11 +193,11 @@ def verified_career_jobs(
         active_listing = listed_adverts(url, read) if public_board else {}
         ad_urls = list(active_listing) if public_board else [url] if individual_ad else []
         company_listing = None
-        if teamtailor or eu_greenhouse or first_party_jobs_index:
+        if teamtailor or eu_greenhouse or first_party_jobs_index or linked_portal:
             tenant_path = path.strip("/").split("/")[0]
             pattern = (rf"/{re.escape(tenant_path)}/jobs/[0-9]+/?" if eu_greenhouse
                        else r"/jobs/[0-9]+(?:-[^/]+)?/?" if teamtailor
-                       else r"/(?:jobs/[0-9]+(?:-[^/]+)?|job/[^/]+-jid-[0-9]+)/?")
+                       else _PORTAL_AD)
             ad_urls = [url] if re.fullmatch(pattern, path) else []
             if not ad_urls and robots.can_fetch(url, CRAWLER_AGENT):
                 listing_raw = read(url)
@@ -196,9 +208,9 @@ def verified_career_jobs(
                     parsed = urllib.parse.urlsplit(address)
                     if parsed.scheme == "https" and parsed.netloc == urllib.parse.urlsplit(url).netloc and re.fullmatch(pattern, parsed.path):
                         ad_urls.append(parsed._replace(query="", fragment="").geturl())
-                    elif (teamtailor or first_party_jobs_index) and parsed.scheme == "https" and parsed.netloc == urllib.parse.urlsplit(url).netloc and parsed.path.rstrip("/") == "/jobs":
+                    elif (teamtailor or first_party_jobs_index or linked_portal) and parsed.scheme == "https" and parsed.netloc == urllib.parse.urlsplit(url).netloc and parsed.path.rstrip("/") == "/jobs":
                         index_url = parsed._replace(query="", fragment="").geturl()
-                if first_party_jobs_index and ad_urls:
+                if (first_party_jobs_index or linked_portal) and ad_urls:
                     company_listing = {"source_url": url, "content_sha256": hashlib.sha256(listing_raw).hexdigest(),
                                        "retrieved_at": datetime.now(timezone.utc).isoformat()}
                 if not ad_urls and index_url and index_url.rstrip("/") != url.rstrip("/") and remaining >= 2 and robots.can_fetch(index_url, CRAWLER_AGENT):
@@ -209,7 +221,7 @@ def verified_career_jobs(
                         parsed = urllib.parse.urlsplit(address)
                         if parsed.scheme == "https" and parsed.netloc == urllib.parse.urlsplit(url).netloc and re.fullmatch(pattern, parsed.path):
                             ad_urls.append(parsed._replace(query="", fragment="").geturl())
-                    if first_party_jobs_index and ad_urls:
+                    if (first_party_jobs_index or linked_portal) and ad_urls:
                         company_listing = {"source_url": index_url, "content_sha256": hashlib.sha256(index_raw).hexdigest(),
                                            "retrieved_at": datetime.now(timezone.utc).isoformat()}
         if workday and not ad_urls:
@@ -260,6 +272,24 @@ def verified_career_jobs(
                 employer_name = " ".join(employer_name.casefold().split())
                 if declared_org and declared_org not in employer_ids:
                     record("employer_mismatch")
+                    continue
+                if linked_portal:
+                    posted = parse_iso_date(item.get("published_at"))
+                    content = (soup.select_one("main") or soup.body or soup).get_text(" ", strip=True)
+                    closes = min(filter(None, (parse_iso_date(item.get("valid_through")), parse_iso_date(extract_job_deadline(content)))), default=None)
+                    if (company_listing and item["url"].rstrip("/") == ad_url.rstrip("/")
+                            and (declared_org or employer_name == legal_name) and posted and posted <= today
+                            and (closes >= today if closes else today - posted <= timedelta(days=30))
+                            and not is_generic_job_title(item["title"]) and not _PORTAL_CLOSED.search(content)):
+                        jobs.append({**item, "employer_name": employer, "kind": "verified_career_ad",
+                                     "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                                     "valid_through": closes.isoformat() if closes else None,
+                                     "career_source_url": linked_from, "career_link_url": url,
+                                     "employer_portal": linked_portal,
+                                     "active_listing": {**company_listing, "advert_url": ad_url},
+                                     "ad_text_excerpt": content[:5000]})
+                        record("verified_adverts")
+                        break
                     continue
                 if company_listing and item["url"].rstrip("/") == ad_url.rstrip("/"):
                     brand = re.sub(r"\s+(?:as|asa)$", "", legal_name)

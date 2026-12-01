@@ -12,7 +12,7 @@ _INTERNAL_FIELDS = {
     "website_attempts", "discovered_social_links", "social_link_assessments",
     "news_discovery_diagnostics", "candidate_job_ads", "pages", "distinct_registry_contacts",
     "verified_site_cache", "source_leads", "ip_registry_observations", "regulatory_observations",
-    "registry_website_declaration",
+    "registry_website_declaration", "scoped_career_adverts", "employer_career_links",
 }
 _SITE_FIELDS = {
     "registry_declared_website", "registry_website_redirect",

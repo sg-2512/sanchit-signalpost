@@ -1402,7 +1402,7 @@ def build_contract_claims_and_evidence(
             continue
         seen_job_keys.add(dedup_k)
 
-        is_verified_board = cand.get("kind") == "verified_career_ad" or "arbeidsplassen.nav.no/stillinger/stilling/" in lower_u or "linkedin.com/jobs/view/" in lower_u
+        is_verified_board = cand.get("kind") in {"verified_career_ad", "scoped_company_site_ad"} or "arbeidsplassen.nav.no/stillinger/stilling/" in lower_u or "linkedin.com/jobs/view/" in lower_u
         j_cand_sha = str(cand.get("content_sha256") or "")
         j_src_url = str(cand.get("source_url") or j_u)
         if not j_cand_sha or (not is_verified_board and j_cand_sha not in valid_page_sha_set):
@@ -1427,6 +1427,9 @@ def build_contract_claims_and_evidence(
             "career_link_url": cand.get("career_link_url"),
             "active_listing": cand.get("active_listing"),
             "ad_text_excerpt": cand.get("ad_text_excerpt"),
+            "ad_employer_excerpt": cand.get("ad_employer_excerpt"),
+            "employer_portal": cand.get("employer_portal"),
+            "retrieved_at": cand.get("retrieved_at"),
             "_priority": 2 if "arbeidsplassen.nav.no" in lower_u else (1 if "linkedin.com/jobs/view/" in lower_u else 0),
         })
 
@@ -1436,7 +1439,9 @@ def build_contract_claims_and_evidence(
     subunit_orgs = [str(u.get("organisation_number")) for u in (l_val.get("locations") or []) if u.get("organisation_number")]
     for item in job_items:
         clean_it = {k: v for k, v in item.items() if not k.startswith("_")}
-        ok, _reason = validate_job_item(clean_it, org=org, company_name=c_name, site_url=website_url or "", site_publishable=is_publishable, subunit_orgs=subunit_orgs)
+        ok, _reason = validate_job_item(clean_it, org=org, company_name=c_name, site_url=website_url or "",
+                                       site_publishable=is_publishable, subunit_orgs=subunit_orgs,
+                                       registry_record=reg_live_rec)
         if ok:
             clean_job_items.append(clean_it)
 
@@ -1501,30 +1506,36 @@ def build_contract_claims_and_evidence(
             "confidence": 0.95,
             "evidence_ids": [jobs_ev_id],
         })
-        if primary_job.get("kind") in {"verified_career_ad", "company_site_ad"}:
+        detailed_job_kinds = {"verified_career_ad", "company_site_ad", "scoped_company_site_ad"}
+        if any(item["kind"] in detailed_job_kinds for item in clean_job_items):
             job_evidence_ids = [jobs_ev_id]
             for index, item in enumerate(clean_job_items):
                 listing = item.get("active_listing")
+                scoped = item["kind"] == "scoped_company_site_ad"
+                if scoped and reg_ev_id and reg_ev_id not in job_evidence_ids:
+                    job_evidence_ids.append(reg_ev_id)
                 if listing:
                     listing_id = f"{jobs_ev_id}-listing-{index + 1}"
                     evidence_items.append({
                         "id": listing_id,
                         "source_url": listing["source_url"],
-                        "source_class": "company_site" if item.get("kind") == "company_site_ad" else "job_board",
+                        "source_class": "company_site" if scoped or item["kind"] == "company_site_ad" else "job_board",
                         "retrieved_at": listing["retrieved_at"],
                         "content_sha256": listing["content_sha256"],
                         "claim_span": f"Published job listing includes {item['url']}",
+                        **({"literal_excerpt": listing["employer_excerpt"]} if scoped else {}),
                     })
                     job_evidence_ids.append(listing_id)
                 career_url = str(item.get("career_source_url") or "")
-                career_sha = crawled_page_shas.get(career_url.rstrip("/"))
+                portal = item.get("employer_portal") or {}
+                career_sha = portal.get("content_sha256") or crawled_page_shas.get(career_url.rstrip("/"))
                 if index:
                     advert_id = f"{jobs_ev_id}-{index + 1}"
                     evidence_items.append({
                         "id": advert_id,
                         "source_url": item["url"],
-                        "source_class": "company_site" if item.get("kind") == "company_site_ad" else "job_board",
-                        "retrieved_at": j_rec.get("retrieved_at") or completed_at,
+                        "source_class": "company_site" if scoped or item["kind"] == "company_site_ad" else "job_board",
+                        "retrieved_at": item.get("retrieved_at") or j_rec.get("retrieved_at") or completed_at,
                         "content_sha256": item["content_sha256"],
                         "literal_excerpt": item.get("ad_text_excerpt"),
                     })
@@ -1538,7 +1549,7 @@ def build_contract_claims_and_evidence(
                         "id": career_id,
                         "source_url": career_url,
                         "source_class": "company_site",
-                        "retrieved_at": w_rec.get("retrieved_at") or completed_at,
+                        "retrieved_at": portal.get("retrieved_at") or w_rec.get("retrieved_at") or completed_at,
                         "content_sha256": career_sha,
                         "claim_span": f"Official recruitment link: {item.get('career_link_url') or item['url']}",
                     })
@@ -1549,6 +1560,9 @@ def build_contract_claims_and_evidence(
         if existing_job:
             existing_job["content_sha256"] = j_sha
             existing_job["source_url"] = j_src_url
+            if primary_job["kind"] == "scoped_company_site_ad":
+                existing_job["literal_excerpt"] = primary_job.get("ad_text_excerpt")
+                existing_job["retrieved_at"] = primary_job.get("retrieved_at") or completed_at
         else:
             evidence_items.append({
                 "id": jobs_ev_id,
